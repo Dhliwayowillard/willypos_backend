@@ -1,7 +1,9 @@
 from rest_framework import serializers
+from Core.tenancy import exists_in_business, serializer_business_id
 from Core.models import Branch, POSTerminal
 from .models import Category, Product, Location, Stock, StockTransaction, StockAdjustment, Supplier, Purchase, PurchaseItem
 from .utils import generate_purchase_reference
+from . import naming
 from Core.permissions import can_view_cost_data
 
 COST_FIELDS = ('cost_price', 'profit_margin')
@@ -46,10 +48,7 @@ class CategorySerializer(serializers.ModelSerializer):
         value = (value or '').strip()
         if not value:
             raise serializers.ValidationError("Category name cannot be empty")
-        duplicates = Category.objects.filter(name__iexact=value)
-        if self.instance is not None:
-            duplicates = duplicates.exclude(pk=self.instance.pk)
-        if duplicates.exists():
+        if exists_in_business(Category, serializer_business_id(self), exclude=self.instance, name__iexact=value):
             raise serializers.ValidationError(f'A category named "{value}" already exists.')
         return value
 
@@ -123,6 +122,8 @@ class ProductSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at', 'created_by', 'updated_by'
         ]
         read_only_fields = ['sku', 'created_at', 'updated_at', 'profit_margin', 'created_by', 'updated_by']
+        # Names are validated by Inventory.naming, which rejects (never silently trims) edge spaces.
+        extra_kwargs = {'name': {'trim_whitespace': False}}
 
     def get_profit_margin(self, obj):
         return round(obj.profit_margin, 2)
@@ -163,15 +164,35 @@ class ProductSerializer(serializers.ModelSerializer):
 
         return result
 
-    def validate_name(self, value):
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.debug(f'Validating name: {value!r} (type: {type(value).__name__})')
-        if not value or not value.strip():
-            raise serializers.ValidationError("Product name cannot be empty")
-        if len(value) < 2:
-            raise serializers.ValidationError("Product name must be at least 2 characters")
-        return value.strip()
+    def _validate_product_name(self, data):
+        """Format and duplicate rules for create, PUT and PATCH (see Inventory.naming).
+
+        An existing product that keeps its current name and active state is not
+        re-validated, so legacy records stay editable and never clash with themselves.
+        """
+        instance = self.instance
+        if instance is not None and 'name' not in data and not (
+            data.get('is_active') and not instance.is_active
+        ):
+            return
+        name = data.get('name', getattr(instance, 'name', None))
+        is_active = data.get('is_active', getattr(instance, 'is_active', True))
+        if (
+            instance is not None
+            and name == instance.name
+            and is_active == instance.is_active
+        ):
+            return
+
+        check = naming.check_name(
+            name,
+            exclude_id=getattr(instance, 'pk', None),
+            is_active=is_active,
+            business_id=serializer_business_id(self, data, parent_fields=('category',)),
+        )
+        if not check.valid:
+            raise serializers.ValidationError({'name': [check.message]})
+        data['name'] = check.name
 
     def validate_sku(self, value):
         import logging
@@ -183,11 +204,11 @@ class ProductSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("SKU cannot exceed 50 characters")
         
         value = value.strip()
-        query = Product.objects.filter(sku=value)
-        if self.instance:
-            query = query.exclude(pk=self.instance.pk)
-        
-        if query.exists():
+        business_id = serializer_business_id(self, getattr(self, 'initial_data', None) and {
+            'category': Category.objects.filter(pk=self.initial_data.get('category')).first()
+            if str(self.initial_data.get('category') or '').isdigit() else None
+        }, parent_fields=('category',))
+        if exists_in_business(Product, business_id, exclude=self.instance, sku=value):
             raise serializers.ValidationError("This SKU already exists")
         return value
 
@@ -216,10 +237,11 @@ class ProductSerializer(serializers.ModelSerializer):
         if value and len(value) > 50:
             raise serializers.ValidationError("Barcode cannot exceed 50 characters")
         if value:
-            query = Product.objects.filter(barcode=value)
-            if self.instance:
-                query = query.exclude(pk=self.instance.pk)
-            if query.exists():
+            business_id = serializer_business_id(self, getattr(self, 'initial_data', None) and {
+                'category': Category.objects.filter(pk=self.initial_data.get('category')).first()
+                if str(self.initial_data.get('category') or '').isdigit() else None
+            }, parent_fields=('category',))
+            if exists_in_business(Product, business_id, exclude=self.instance, barcode=value):
                 raise serializers.ValidationError("This barcode already exists")
         return value
 
@@ -227,6 +249,7 @@ class ProductSerializer(serializers.ModelSerializer):
         import logging
         logger = logging.getLogger(__name__)
         logger.debug(f'Running final validation on data: {data}')
+        self._validate_product_name(data)
         cost_price = data.get('cost_price', getattr(self.instance, 'cost_price', None))
         selling_price = data.get('selling_price', getattr(self.instance, 'selling_price', None))
         bundle_quantity = data.get('bundle_quantity', getattr(self.instance, 'bundle_quantity', None))
@@ -254,25 +277,33 @@ class ProductSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         try:
-            return super().create(validated_data)
+            with transaction.atomic():
+                return super().create(validated_data)
         except IntegrityError as e:
-            error_str = str(e).lower()
-            if 'barcode' in error_str:
-                raise serializers.ValidationError({'barcode': 'This barcode already exists'})
-            elif 'sku' in error_str:
-                raise serializers.ValidationError({'sku': 'This SKU already exists'})
-            raise
-    
+            self._raise_for_integrity_error(e)
+        except naming.DuplicateProductError as e:
+            raise serializers.ValidationError({'name': [e.check.message]})
+
     def update(self, instance, validated_data):
         try:
-            return super().update(instance, validated_data)
+            with transaction.atomic():
+                return super().update(instance, validated_data)
         except IntegrityError as e:
-            error_str = str(e).lower()
-            if 'barcode' in error_str:
-                raise serializers.ValidationError({'barcode': 'This barcode already exists'})
-            elif 'sku' in error_str:
-                raise serializers.ValidationError({'sku': 'This SKU already exists'})
-            raise
+            self._raise_for_integrity_error(e)
+        except naming.DuplicateProductError as e:
+            raise serializers.ValidationError({'name': [e.check.message]})
+
+    @staticmethod
+    def _raise_for_integrity_error(error):
+        error_str = str(error).lower()
+        if 'name_key' in error_str:
+            # Two requests created the same name at once; the database constraint caught it.
+            raise serializers.ValidationError({'name': [naming.MSG_EXACT]})
+        if 'barcode' in error_str:
+            raise serializers.ValidationError({'barcode': 'This barcode already exists'})
+        if 'sku' in error_str:
+            raise serializers.ValidationError({'sku': 'This SKU already exists'})
+        raise error
 
 
 class LocationSerializer(serializers.ModelSerializer):
@@ -565,7 +596,10 @@ class PurchaseCreateUpdateSerializer(serializers.ModelSerializer):
         # Auto-generate reference if not provided
         reference = validated_data.get('reference') or ''
         if not reference.strip():
-            validated_data['reference'] = generate_purchase_reference()
+            owner = validated_data.get('branch') or validated_data.get('supplier')
+            validated_data['reference'] = generate_purchase_reference(
+                getattr(owner, 'business_id', None)
+            )
         
         # Auto-receive purchases on creation for better UX
         validated_data.setdefault('status', Purchase.RECEIVED)

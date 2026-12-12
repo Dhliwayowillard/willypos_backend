@@ -113,5 +113,5 @@ class BootstrapRegistrationFlowTests(TestCase):
 			'password_confirm': 'SecurePass123!',
 		}
 		response = self.client.post('/api/accounts/users/', payload, format='json')
-		self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+		self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 		self.assertEqual(User.objects.filter(email='second.user@example.com').count(), 0)

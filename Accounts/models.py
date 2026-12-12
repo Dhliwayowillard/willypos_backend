@@ -2,6 +2,8 @@ from django.contrib.auth.models import AbstractUser
 from django.db import models
 from django.core.exceptions import ValidationError
 
+from Core.tenancy import TenantManager, business_fk
+
 
 class User(AbstractUser):
     """
@@ -102,6 +104,10 @@ class User(AbstractUser):
         unique=True,
         db_index=True,
         help_text="Email address (used for login)"
+    )
+    is_platform_admin = models.BooleanField(
+        default=False,
+        help_text="WillyPOS platform operator (D3). Never combined with a business membership.",
     )
     phone = models.CharField(
         max_length=20,
@@ -235,3 +241,65 @@ class UserSecurity(models.Model):
 
     def __str__(self):
         return f"Security settings for user {self.user_id}"
+
+
+class DeviceSession(models.Model):
+    """
+    A sign-in on one device (D4/D5): bound to the user, the device and the
+    business. Several may exist per user; each can be ended on its own.
+    Only a SHA-256 hash of the session key is stored.
+    """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # authentication finds the session before any business is known
+
+    KEY_PREFIX = 'wds_'
+
+    key_hash = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='device_sessions')
+    device = models.ForeignKey('Sync.Device', on_delete=models.CASCADE, related_name='sessions')
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_used_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    revoke_reason = models.CharField(max_length=40, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['user', 'revoked_at']), models.Index(fields=['device', 'revoked_at'])]
+
+    def __str__(self):
+        return f"Session {self.pk} of user {self.user_id} on device {self.device_id}"
+
+
+class SignInRequest(models.Model):
+    """
+    A staff member's sign-in on a new phone that waits for their current phone
+    to allow it (phone testing, 10 Dec). The new phone holds the request key
+    (only its hash is stored) and asks every few seconds; the current phone
+    sees the request on its session check and allows or refuses it. With no
+    answer the request expires and the owner or an admin can end the old
+    sign-in from People -> Devices.
+    """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # the new phone is not signed in yet
+
+    PENDING, APPROVED, DENIED, USED = 'PENDING', 'APPROVED', 'DENIED', 'USED'
+    STATUSES = [(PENDING, 'Pending'), (APPROVED, 'Approved'), (DENIED, 'Denied'), (USED, 'Used')]
+
+    key_hash = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sign_in_requests')
+    device = models.ForeignKey('Sync.Device', on_delete=models.CASCADE, related_name='sign_in_requests')
+    status = models.CharField(max_length=10, choices=STATUSES, default=PENDING)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decided_on = models.ForeignKey('Sync.Device', null=True, blank=True, on_delete=models.SET_NULL,
+                                   related_name='+')
+
+    class Meta:
+        indexes = [models.Index(fields=['user', 'status'])]
+
+    def __str__(self):
+        return f"Sign-in request {self.pk} of user {self.user_id} on device {self.device_id} ({self.status})"

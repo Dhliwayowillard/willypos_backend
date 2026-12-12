@@ -34,7 +34,7 @@ schema_view = get_schema_view(
         - **Sales**: Quotations, Sales, and related operations
         
         ## Authentication
-        All endpoints require authentication via session or basic auth.
+        All endpoints require authentication via token or session.
         """,
         contact=openapi.Contact(email="contact@example.com"),
         license=openapi.License(name="MIT License"),
@@ -46,11 +46,13 @@ schema_view = get_schema_view(
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/core/', include('Core.api_urls')),
+    path('api/registration/', include('Core.registration_urls')),
     path('api/accounts/', include('Accounts.urls')),
     path('api/licensing/', include('Licensing.urls')),
     path('api/inventory/', include('Inventory.urls')),
     path('api/sales/', include('Sales.urls')),
     path('api/sync/', include('Sync.urls')),
+    path('api/devices/', include('Sync.device_urls')),
     path('api/notifications/', include('Notifications.urls')),
     
     # Swagger/OpenAPI Documentation

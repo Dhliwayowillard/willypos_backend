@@ -14,53 +14,6 @@ from django.conf import settings
 from django.utils import timezone
 
 
-class MachineFingerprint:
-    """Generate and manage machine fingerprints for offline licensing"""
-
-    @staticmethod
-    def get_machine_fingerprint() -> str:
-        """
-        Generate a unique fingerprint for this machine based on hardware identifiers.
-        Uses CPU, MAC address, and system info to create a stable identifier.
-        """
-        fingerprint_data = []
-
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Cryptography') as key:
-                machine_guid, _ = winreg.QueryValueEx(key, 'MachineGuid')
-                fingerprint_data.append(('machine_guid', machine_guid.strip()))
-        except Exception:
-            fingerprint_data.append(('machine_guid', 'unknown'))
-
-        try:
-            mac = uuid.getnode()
-            fingerprint_data.append(('mac', format(mac, '012x')))
-        except Exception:
-            fingerprint_data.append(('mac', 'unknown'))
-
-        try:
-            hostname = socket.gethostname()
-            fingerprint_data.append(('hostname', hostname))
-        except Exception:
-            fingerprint_data.append(('hostname', 'unknown'))
-
-        fingerprint_data.append(('system', platform.system()))
-        fingerprint_data.append(('machine', platform.machine()))
-
-        fingerprint_str = '|'.join([f'{key}:{value}' for key, value in fingerprint_data])
-        return hashlib.sha256(fingerprint_str.encode('utf-8')).hexdigest()
-
-    @staticmethod
-    def get_machine_name() -> str:
-        """Get friendly machine name (Windows computer name)"""
-        try:
-            return socket.gethostname()
-        except Exception:
-            return platform.node()
-
-
 class LicenseKeyGenerator:
     """Generate and sign license keys using RSA cryptography"""
 

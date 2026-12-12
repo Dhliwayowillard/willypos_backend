@@ -43,6 +43,23 @@ class UserSerializer(serializers.ModelSerializer):
         return super().update(instance, validated_data)
 
 
+class ProfileSerializer(UserSerializer):
+    """
+    A user editing their own profile. Only personal details are writable:
+    role, branch and the active flag are read-only, and the password is not
+    accepted here at all (it changes through the change-password endpoint,
+    which checks the current one).
+    """
+    branch = serializers.PrimaryKeyRelatedField(read_only=True)
+
+    class Meta(UserSerializer.Meta):
+        fields = [f for f in UserSerializer.Meta.fields if f != 'password']
+        extra_kwargs = {}
+        read_only_fields = [
+            'role', 'is_active', 'is_staff', 'is_superuser', 'date_joined', 'last_login',
+        ]
+
+
 class UserSimpleSerializer(serializers.ModelSerializer):
     branch_name = serializers.CharField(source='branch.name', read_only=True)
 
@@ -61,9 +78,14 @@ class LoginSerializer(serializers.Serializer):
 
 class RegistrationSerializer(serializers.ModelSerializer):
     """
-    Serializer for user registration
+    Serializer for adding a user.
+
+    The password is optional: without one the server sets a random temporary
+    password and returns it once (Phase 5: no shared default password). A
+    chosen password must be confirmed.
     """
-    password_confirm = serializers.CharField(write_only=True)
+    password = serializers.CharField(write_only=True, required=False, allow_blank=False)
+    password_confirm = serializers.CharField(write_only=True, required=False)
 
     branch = serializers.PrimaryKeyRelatedField(
         queryset=Branch.objects.filter(is_active=True),
@@ -82,14 +104,14 @@ class RegistrationSerializer(serializers.ModelSerializer):
         }
 
     def validate(self, attrs):
-        if attrs['password'] != attrs['password_confirm']:
+        if 'password' in attrs and attrs.get('password') != attrs.get('password_confirm'):
             raise serializers.ValidationError({
                 'password_confirm': 'Passwords do not match.'
             })
         return attrs
 
     def create(self, validated_data):
-        validated_data.pop('password_confirm')
+        validated_data.pop('password_confirm', None)
         validated_data['password'] = make_password(validated_data.get('password'))
         return super().create(validated_data)
 

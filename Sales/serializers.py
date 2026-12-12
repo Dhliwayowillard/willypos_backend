@@ -1,4 +1,5 @@
 import uuid
+from Core.tenancy import exists_in_business, inherit_business, serializer_business_id
 from rest_framework import serializers
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
@@ -10,7 +11,7 @@ from .models import (
     Layby, LaybyItem, LaybyPayment, LaybyRefund, DailyReconciliation,
     Return, ReturnItem
 )
-from .pricing import validate_sale_prices, record_price_override
+from .pricing import validate_sale_prices, record_price_override, approver_from_token
 
 
 class CustomerSerializer(serializers.ModelSerializer):
@@ -45,6 +46,10 @@ class CustomerSerializer(serializers.ModelSerializer):
     def validate_email(self, value):
         if value and '@' not in value:
             raise serializers.ValidationError("Invalid email format")
+        # Unique per business, case-insensitive (Phase 2, step 6; fixes V8).
+        business_id = serializer_business_id(self)
+        if value and exists_in_business(Customer, business_id, exclude=self.instance, email__iexact=value.strip()):
+            raise serializers.ValidationError('A customer with this email already exists.')
         return value
 
 
@@ -291,7 +296,7 @@ class QuotationSerializer(serializers.ModelSerializer):
 
         with transaction.atomic():
             quotation = Quotation.objects.create(**validated_data)
-            QuotationItem.objects.bulk_create([
+            QuotationItem.objects.bulk_create(inherit_business(quotation, [
                 QuotationItem(
                     quotation=quotation,
                     product_id=item['product'],
@@ -301,7 +306,7 @@ class QuotationSerializer(serializers.ModelSerializer):
                     discount_amount=item.get('discount_amount', 0),
                 )
                 for item in items
-            ])
+            ]))
         return quotation
 
     def get_total_amount(self, obj):
@@ -530,9 +535,17 @@ class SaleSerializer(serializers.ModelSerializer):
             if not items:
                 raise serializers.ValidationError({"items": ["At least one item is required"]})
 
-            # Authoritative selling-price rules (permission + bundle floor).
+            # Authoritative selling-price rules (permission, discount limit,
+            # bundle floor). A bigger discount needs an approval token from
+            # POST /api/sales/discount-approval/ (decision 2026-12-11).
             request = self.context.get('request')
-            validate_sale_prices(items, getattr(request, 'user', None))
+            from Core.tenancy import current_business_id
+            approver = approver_from_token(
+                (getattr(request, 'data', None) or {}).get('discount_approval_token'),
+                current_business_id(),
+            )
+            self._discount_approver = approver
+            validate_sale_prices(items, getattr(request, 'user', None), approver)
         
         # Validate layby-payment method relationship
         payment_method = data.get('payment_method')
@@ -577,7 +590,13 @@ class SaleSerializer(serializers.ModelSerializer):
                 if not item_serializer.is_valid():
                     # Clean up sale if validation fails
                     sale.delete()
-                    raise serializers.ValidationError({"items": [f"Item {i+1}: {item_serializer.errors}"]})
+                    product_name = Product.objects.filter(pk=item_data.get('product')).values_list('name', flat=True).first()
+                    reasons = ' '.join(
+                        str(msg) for msgs in item_serializer.errors.values()
+                        for msg in (msgs if isinstance(msgs, (list, tuple)) else [msgs])
+                    )
+                    label = product_name or f'Item {i+1}'
+                    raise serializers.ValidationError({"items": [f"{label}: {reasons}"]})
                 
                 validated_item = item_serializer.validated_data
                 product = Product.objects.get(id=validated_item['product'])
@@ -623,8 +642,9 @@ class SaleSerializer(serializers.ModelSerializer):
         # sale never leaves entries behind.
         request = self.context.get('request')
         actor = getattr(request, 'user', None) or sale.sold_by
+        approver = getattr(self, '_discount_approver', None)
         for sale_item, catalog_price in price_overrides:
-            record_price_override(sale, sale_item, catalog_price, actor)
+            record_price_override(sale, sale_item, catalog_price, actor, approver)
         if sale.status == 'PENDING':
             from .signals import _reserve_inventory, _get_or_create_location
             location = _get_or_create_location()

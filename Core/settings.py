@@ -39,7 +39,7 @@ if _raw_allowed_hosts:
     ALLOWED_HOSTS = [h.strip() for h in _raw_allowed_hosts.split(',') if h.strip()]
 else:
     # Fallback for local development only — lock this down in production.
-    ALLOWED_HOSTS = ['localhost', '127.0.0.1', '::1']
+    ALLOWED_HOSTS = ['localhost', '127.0.0.1', '10.55.13.151','::1']
 
 # CORS Settings
 # ---------------------------------------------------------------------------
@@ -56,6 +56,7 @@ _cors_origins_default = ','.join([
     'http://127.0.0.1:8081',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
+    'http://10.55.13.151:8000',
     'http://192.168.0.195:8081',  # Expo LAN dev
 ])
 CORS_ALLOWED_ORIGINS = [
@@ -81,6 +82,7 @@ CORS_ALLOW_HEADERS = [
     'x-csrftoken',
     'x-requested-with',
     'x-machine-fingerprint',
+    'idempotency-key',
 ]
 
 # Application definition
@@ -115,7 +117,7 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'Core.middleware.AuditUserMiddleware',
-    'Licensing.middleware.LicenseEnforcementMiddleware',
+    'Core.middleware.TenantContextMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -209,10 +211,11 @@ REST_FRAMEWORK = {
     # The token authenticator must come first: DRF answers 401 (instead of 403)
     # only when the first authenticator defines a WWW-Authenticate header, and
     # clients rely on 401 to detect an expired or revoked session.
+    # HTTP Basic auth is deliberately absent: it sent the password with every
+    # request and bypassed the login throttle, 2FA and the session timeout.
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'Accounts.authentication.ActivityTokenAuthentication',
         'rest_framework.authentication.SessionAuthentication',
-        'rest_framework.authentication.BasicAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
@@ -221,12 +224,48 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         # Limits password / one-time-code guessing against the login endpoint.
         'login': os.environ.get('LOGIN_THROTTLE_RATE', '30/min'),
+        # Public business registration (Phase 3).
+        'registration': os.environ.get('REGISTRATION_THROTTLE_RATE', '10/hour'),
+        # Owner email verification (Phase 8): code entry and resend, per user.
+        'email_verification': os.environ.get('EMAIL_VERIFICATION_THROTTLE_RATE', '20/hour'),
+        # Anonymous device activation with a one-time code (Phase 5).
+        'device_activation': os.environ.get('DEVICE_ACTIVATION_THROTTLE_RATE', '60/hour'),  # shared mobile addresses
     },
     'PAGE_SIZE': 50,
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
     ],
 }
+
+# Two-factor authentication encryption key. Encrypts TOTP secrets and keys
+# the recovery-code hashes, so rotating SECRET_KEY no longer locks users out
+# of 2FA. Any long random string, e.g.
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
+# Secrets written under the old SECRET_KEY-derived key are still read; run
+# `manage.py rotate_two_factor_key` once to re-encrypt them with this key.
+TWO_FACTOR_ENCRYPTION_KEY = os.environ.get('TWO_FACTOR_ENCRYPTION_KEY', '')
+
+# The original /api/sync/ (v1) endpoints. Replaced by /api/sync/v2/, which
+# authenticates the device as well as the user. Off by default; only switch
+# back on as a short-lived rollback.
+SYNC_V1_ENABLED = os.environ.get('SYNC_V1_ENABLED', 'False').lower() == 'true'
+
+# Phase 3: public business registration. OFF by default: the plan onboards no
+# new business until Release D (Phase 8 passed). Turn on only by decision.
+REGISTRATION_ENABLED = os.environ.get('REGISTRATION_ENABLED', 'False').lower() == 'true'
+# A setup session (resumable wizard) expires after this many hours.
+SETUP_SESSION_HOURS = int(os.environ.get('SETUP_SESSION_HOURS', '24'))
+# D21: Android trial length.
+TRIAL_DAYS = int(os.environ.get('TRIAL_DAYS', '30'))
+# D13 rehearsal (staging only): PostgreSQL row-level security under the app's scoping.
+# Never on in production until decided after Release D. See Core/rls.py.
+RLS_REHEARSAL = os.environ.get('RLS_REHEARSAL', 'False').lower() == 'true'
+# Phase 8: owner email verification. The trial starts when the code is entered.
+EMAIL_CODE_MINUTES = int(os.environ.get('EMAIL_CODE_MINUTES', '15'))
+EMAIL_CODE_MAX_SENDS = int(os.environ.get('EMAIL_CODE_MAX_SENDS', '5'))  # per 24 hours
+# Phase 5: activation codes and device-bound sessions (D4/D5).
+ACTIVATION_CODE_MINUTES = int(os.environ.get('ACTIVATION_CODE_MINUTES', '15'))
+DEVICE_SESSION_DAYS = int(os.environ.get('DEVICE_SESSION_DAYS', '30'))
 
 # Notification configuration
 NOTIFICATIONS_LAYBY_DUE_REMINDER_DAYS = int(
@@ -255,9 +294,13 @@ EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', 10))
 # Token Expiry Settings (30 days)
 TOKEN_EXPIRED_DAYS = int(os.environ.get('TOKEN_EXPIRED_DAYS', 30))
 
-# Licensing configuration for offline machine-based activation.
-LICENSE_ENFORCEMENT_ENABLED = os.environ.get('LICENSE_ENFORCEMENT_ENABLED', 'False').lower() == 'true'
-LICENSE_TRIAL_DAYS = int(os.environ.get('LICENSE_TRIAL_DAYS', 30))
+# Licensing. The desktop machine licence (LICENSE_ENFORCEMENT_ENABLED, exempt paths,
+# machine registrations) was removed with D9 on 2026-12-10.
+# Phase 7 (P7-1): Android licence enforcement (D9/D21).
+# Off until every business has a licence.
+ANDROID_LICENCE_ENFORCEMENT = os.environ.get('ANDROID_LICENCE_ENFORCEMENT', 'False').lower() == 'true'
+LICENCE_GRACE_DAYS = 7
+LICENCE_EXPIRING_DAYS = 7
 LICENSE_PUBLIC_KEY_PATH = os.environ.get(
     'LICENSE_PUBLIC_KEY_PATH',
     str(BASE_DIR / 'keys' / 'public_key.pem')
@@ -266,32 +309,23 @@ LICENSE_PRIVATE_KEY_PATH = os.environ.get(
     'LICENSE_PRIVATE_KEY_PATH',
     str(BASE_DIR / 'keys' / 'private_key.pem')
 )
-_DEFAULT_LICENSE_EXEMPT_PATH_PREFIXES = (
-    '/admin/',
-    '/api/docs/',
-    '/swagger/',
-    '/redoc/',
-    '/static/',
-    '/media/',
-    '/api/licensing/',
-    '/api/accounts/',
-)
-
-_env_exempt_paths_raw = os.environ.get('LICENSE_EXEMPT_PATH_PREFIXES', '').strip()
-if _env_exempt_paths_raw:
-    _env_exempt_paths = []
-    for value in _env_exempt_paths_raw.split(','):
-        path = value.strip()
-        if not path:
-            continue
-        if not path.startswith('/'):
-            path = f'/{path}'
-        _env_exempt_paths.append(path.rstrip('/') + '/')
-
-    # Keep baseline exemptions and allow env to add custom paths.
-    LICENSE_EXEMPT_PATH_PREFIXES = tuple(dict.fromkeys((*_DEFAULT_LICENSE_EXEMPT_PATH_PREFIXES, *_env_exempt_paths)))
-else:
-    LICENSE_EXEMPT_PATH_PREFIXES = _DEFAULT_LICENSE_EXEMPT_PATH_PREFIXES
+# HTTPS hardening. Off by default so local development over http keeps working;
+# switch on in production once TLS is terminating in front of the app.
+#   HTTPS_ENABLED=true            redirect to https, secure cookies, HSTS
+#   BEHIND_TLS_PROXY=true         trust X-Forwarded-Proto from the reverse proxy
+#                                 (enable ONLY if the proxy always sets/overwrites it)
+#   HSTS_SECONDS=3600             start small; raise to 31536000 once confirmed
+HTTPS_ENABLED = os.environ.get('HTTPS_ENABLED', 'False').lower() == 'true'
+if HTTPS_ENABLED:
+    if os.environ.get('BEHIND_TLS_PROXY', 'False').lower() == 'true':
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = int(os.environ.get('HSTS_SECONDS', 3600))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = False
+    SECURE_HSTS_PRELOAD = False
+    SECURE_CONTENT_TYPE_NOSNIFF = True
 
 # Swagger/OpenAPI Settings
 SWAGGER_SETTINGS = {
@@ -313,10 +347,6 @@ SWAGGER_SETTINGS = {
             'in': 'cookie',
             'description': 'Django session cookie'
         },
-        'BasicAuth': {
-            'type': 'basic',
-            'description': 'HTTP Basic Authentication'
-        }
     },
     'DEFAULT_FIELD_INSPECTORS': [
         'drf_yasg.inspectors.CamelCaseJSONFilter',

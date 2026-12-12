@@ -8,3 +8,5 @@ class LicensingConfig(AppConfig):
 
     def ready(self):
         import Licensing.signals  # noqa
+        from Licensing.android import install_drf_hook
+        install_drf_hook()

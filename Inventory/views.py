@@ -1,5 +1,6 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 from django.db.models import Count, F, Q, Sum, Prefetch
@@ -9,6 +10,7 @@ from django.utils.dateparse import parse_datetime
 from Core.access import branch_scoped_queryset
 from Core.permissions import ScopePermission
 from .models import Category, Product, Location, Stock, StockTransaction, StockAdjustment, Supplier, Purchase, PurchaseItem
+from . import naming, product_import
 from .serializers import (
     CategorySerializer, ProductSerializer, ProductVariantCompatibilitySerializer,
     LocationSerializer, StockSerializer, StockTransactionSerializer, StockAdjustmentSerializer,
@@ -142,6 +144,8 @@ class ProductViewSet(BaseViewSet):
             self.perform_create(serializer)
         except IntegrityError as e:
             err = str(e).lower()
+            if 'name_key' in err:
+                return Response({'name': [naming.MSG_EXACT]}, status=status.HTTP_400_BAD_REQUEST)
             if 'barcode' in err:
                 return Response({'barcode': ['This barcode already exists']}, status=status.HTTP_400_BAD_REQUEST)
             if 'sku' in err:
@@ -171,9 +175,11 @@ class ProductViewSet(BaseViewSet):
     @action(detail=False, methods=['get'])
     def low_stock(self, request):
         """Get products below reorder level."""
+        # Phase 8: was `stock__…` (no such relation: every call failed) OR'd with
+        # reorder_level > 0 (which listed every product with a reorder level).
         queryset = self.get_queryset().filter(
-            Q(stock__quantity__lt=F('reorder_level')) |
-            Q(reorder_level__gt=0)
+            reorder_level__gt=0,
+            stock_levels__quantity__lt=F('reorder_level'),
         ).distinct()
         
         serializer = self.get_serializer(queryset, many=True)
@@ -197,11 +203,60 @@ class ProductViewSet(BaseViewSet):
         product = self.get_object()
         product.is_active = True
         product.updated_by = request.user
-        product.save()
+        try:
+            product.save()
+        except naming.DuplicateProductError as e:
+            return Response({'name': [e.check.message], 'detail': e.check.message}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
             {'detail': f'Product {product.name} activated successfully.'},
             status=status.HTTP_200_OK
         )
+
+    @action(detail=False, methods=['post'], url_path='import', url_name='import', parser_classes=[MultiPartParser, FormParser])
+    def import_products(self, request):
+        """Bulk-create products from a CSV/Excel file using the standard naming rules.
+
+        Multipart fields: ``file`` (required), ``dry_run`` (validate only) and
+        ``include_review`` (also import rows that merely look similar to an existing product).
+        """
+        upload = request.FILES.get('file')
+        if upload is None:
+            return Response({'detail': 'Attach a .csv or .xlsx file in the "file" field.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        def flag(key):
+            return str(request.data.get(key, '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+        try:
+            summary = product_import.import_products(
+                upload, request.user, dry_run=flag('dry_run'), include_review=flag('include_review'),
+            )
+        except product_import.ImportFileError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(summary, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['get'], url_path='check-name')
+    def check_name(self, request):
+        """Live duplicate / format check for a product name (never writes).
+
+        Query params: ``name`` (required), ``exclude_id`` (the product being edited),
+        ``is_active`` (default true). Cashiers may call it (inventory read scope).
+        """
+        raw_name = request.query_params.get('name')
+        if raw_name is None:
+            return Response({'detail': 'The name parameter is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        exclude_id = request.query_params.get('exclude_id')
+        if exclude_id not in (None, ''):
+            try:
+                exclude_id = int(exclude_id)
+            except ValueError:
+                return Response({'detail': 'exclude_id must be an integer.'}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            exclude_id = None
+
+        is_active = request.query_params.get('is_active', 'true').lower() != 'false'
+        check = naming.check_name(raw_name, exclude_id=exclude_id, is_active=is_active)
+        return Response(check.as_dict())
 
     @action(detail=False, methods=['get'], url_path='by-barcode')
     def by_barcode(self, request):
@@ -462,6 +517,47 @@ class StockAdjustmentViewSet(BaseViewSet):
 
         return queryset
 
+    BATCH_MAX_ITEMS = 100
+
+    @action(detail=False, methods=['post'], url_path='batch')
+    def batch(self, request):
+        """Adjust several products at once, all or nothing (phone test 2026-12-10).
+
+        Body: {"location"?: id, "reason": str, "reference"?: str, "notes"?: str,
+               "items": [{"product": id, "quantity_after": int}, ...]}
+        Each line goes through the same checks as a single adjustment. If any
+        line is refused nothing is saved, and the answer names the line:
+        {"items": {"<index>": {...errors}}}.
+        """
+        from django.db import transaction
+
+        items = request.data.get('items')
+        if not isinstance(items, list) or not items:
+            raise ValidationError({'items': 'Add at least one product.'})
+        if len(items) > self.BATCH_MAX_ITEMS:
+            raise ValidationError({'items': f'At most {self.BATCH_MAX_ITEMS} products at a time.'})
+        products = [item.get('product') if isinstance(item, dict) else None for item in items]
+        if len(set(products)) != len(products):
+            raise ValidationError({'items': 'Each product may appear only once.'})
+
+        shared = {key: request.data.get(key) for key in ('location', 'reason', 'reference', 'notes')
+                  if request.data.get(key) not in (None, '')}
+        created = []
+        with transaction.atomic():
+            for index, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise ValidationError({'items': {str(index): 'Invalid line.'}})
+                data = {**shared, 'product': item.get('product'), 'quantity_after': item.get('quantity_after')}
+                serializer = self.get_serializer(data=data)
+                if not serializer.is_valid():
+                    raise ValidationError({'items': {str(index): serializer.errors}})
+                try:
+                    self.perform_create(serializer)
+                except ValidationError as exc:
+                    raise ValidationError({'items': {str(index): exc.detail}})
+                created.append(serializer.data)
+        return Response({'count': len(created), 'results': created}, status=status.HTTP_201_CREATED)
+
 
 class SupplierViewSet(BaseViewSet):
     serializer_class = SupplierSerializer
@@ -569,13 +665,15 @@ class PurchaseViewSet(BaseViewSet):
         if status_filter:
             queryset = queryset.filter(status=status_filter)
         
-        # Filter by date range
+        # Filter by date range: whole calendar days, both ends included (as
+        # sales). Comparing the timestamp with a bare date treated end_date as
+        # its midnight, so "today" returned nothing (phone testing 11 Dec).
         start_date = self.request.query_params.get('start_date')
         end_date = self.request.query_params.get('end_date')
         if start_date:
-            queryset = queryset.filter(created_at__gte=start_date)
+            queryset = queryset.filter(created_at__date__gte=start_date)
         if end_date:
-            queryset = queryset.filter(created_at__lte=end_date)
+            queryset = queryset.filter(created_at__date__lte=end_date)
         
         return queryset
     
@@ -643,3 +741,16 @@ class PurchaseItemViewSet(BaseViewSet):
             queryset = queryset.filter(product_id=product)
         
         return queryset
+
+
+class DashboardView(viewsets.ViewSet):
+    """GET /api/inventory/dashboard/?start=YYYY-MM-DD&end=YYYY-MM-DD (default today).
+
+    Counts, stock value at cost and the sales-vs-purchases series for the
+    dashboard; each figure is null when the user may not read that area.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def list(self, request):
+        from .dashboard import build_dashboard
+        return Response(build_dashboard(request.user, request.query_params))

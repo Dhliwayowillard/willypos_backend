@@ -1,5 +1,6 @@
 from django.db import transaction
 from rest_framework import serializers
+from Core.tenancy import exists_in_business, serializer_business_id
 
 from .models import AuditLog, Branch, CompanyProfile, POSTerminal
 
@@ -118,6 +119,22 @@ class BranchSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['created_at', 'updated_at', 'created_by', 'updated_by']
 
+    # Names and codes are unique per business, compared case-insensitively
+    # (Phase 2, step 6).
+    def validate_name(self, value):
+        value = (value or '').strip()
+        business_id = serializer_business_id(self)
+        if exists_in_business(Branch, business_id, exclude=self.instance, name__iexact=value):
+            raise serializers.ValidationError('A branch with this name already exists.')
+        return value
+
+    def validate_code(self, value):
+        value = (value or '').strip()
+        business_id = serializer_business_id(self)
+        if exists_in_business(Branch, business_id, exclude=self.instance, code__iexact=value):
+            raise serializers.ValidationError('A branch with this code already exists.')
+        return value
+
 
 class POSTerminalSerializer(serializers.ModelSerializer):
     branch_name = serializers.CharField(source='branch.name', read_only=True)
@@ -133,6 +150,15 @@ class POSTerminalSerializer(serializers.ModelSerializer):
             'created_by', 'updated_by'
         ]
         read_only_fields = ['created_at', 'updated_at', 'created_by', 'updated_by', 'last_seen_at']
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        code = attrs.get('code')
+        if code is not None:
+            business_id = serializer_business_id(self, attrs, parent_fields=('branch',))
+            if exists_in_business(POSTerminal, business_id, exclude=self.instance, code__iexact=code.strip()):
+                raise serializers.ValidationError({'code': 'A POS terminal with this code already exists.'})
+        return attrs
 
 
 class AuditLogSerializer(serializers.ModelSerializer):

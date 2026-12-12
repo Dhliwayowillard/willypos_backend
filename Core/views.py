@@ -1,6 +1,8 @@
 import json
 import logging
 import uuid
+from rest_framework.exceptions import NotFound
+from Core.tenancy import current_business_id
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -127,8 +129,16 @@ class CompanyProfileView(APIView):
     permission_scope = 'company'
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
+    def _business_id(self, request):
+        # The caller's own business only (request scoping); never pk 1 by default.
+        business_id = current_business_id()
+        if business_id is None:
+            raise NotFound('No business is associated with this account.')
+        return business_id
+
     def get(self, request):
-        return Response(CompanyProfileSerializer(CompanyProfile.load()).data)
+        profile = CompanyProfile.objects.get(pk=self._business_id(request))
+        return Response(CompanyProfileSerializer(profile).data)
 
     def put(self, request):
         return self._update(request, partial=False)
@@ -137,10 +147,10 @@ class CompanyProfileView(APIView):
         return self._update(request, partial=True)
 
     def _update(self, request, partial):
+        business_id = self._business_id(request)
         with transaction.atomic():
-            CompanyProfile.load()
             # Row lock so concurrent edits (and logo replacements) apply one at a time.
-            profile = CompanyProfile.objects.select_for_update().get(pk=CompanyProfile.SINGLETON_PK)
+            profile = CompanyProfile.objects.select_for_update().get(pk=business_id)
             serializer = CompanyProfileSerializer(profile, data=request.data, partial=partial)
             serializer.is_valid(raise_exception=True)
             serializer.save(updated_by=request.user)
@@ -199,14 +209,24 @@ class BackupViewSet(viewsets.ViewSet):
         return self.backup_dir / 'backup_events.json'
 
     def _ensure_manager(self, request):
+        """
+        Backups are platform-only. A backup holds, and a restore overwrites,
+        the whole database (every user, password hash and business), so a
+        business manager or ADMIN must not reach it. Only the platform
+        operator (Django superuser) may.
+        """
         user = request.user
         if not getattr(user, 'is_authenticated', False):
             return Response({'detail': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
 
-        if getattr(user, 'is_superuser', False) or getattr(user, 'is_manager', False):
+        if getattr(user, 'is_superuser', False):
+            # A whole-database backup or restore is platform-level: run it
+            # unscoped (the middleware restores scoping at the end of the request).
+            from Core.tenancy import UNSET, set_current_business
+            set_current_business(UNSET)
             return None
 
-        return Response({'detail': 'Only administrators and managers can manage backups.'}, status=status.HTTP_403_FORBIDDEN)
+        return Response({'detail': 'Backups are managed by the platform operator.'}, status=status.HTTP_403_FORBIDDEN)
 
     def _serialize_backup_file(self, path: Path) -> dict:
         stat = path.stat()
@@ -495,7 +515,7 @@ class BackupViewSet(viewsets.ViewSet):
             except Exception as exc:
                 logger.exception('Restore failed')
                 self._append_event('RESTORE', f'Restore failed: {exc}', actor=request.user, outcome='FAILED')
-                return Response({'detail': f'Restore failed: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'detail': 'Restore failed. Check the server logs for details.'}, status=status.HTTP_400_BAD_REQUEST)
         finally:
             temp_path.unlink(missing_ok=True)
 

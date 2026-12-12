@@ -1,4 +1,5 @@
 from rest_framework import viewsets, permissions, status, filters
+from Core.tenancy import current_business_id
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
@@ -8,7 +9,8 @@ from django.utils import timezone
 import logging
 import uuid
 from django.db import transaction
-from Core.access import branch_scoped_queryset
+from rest_framework.permissions import BasePermission
+from Core.access import branch_scoped_queryset, has_business_wide_access
 from Core.permissions import ScopePermission, require_scope
 from .models import (
     Customer, Quotation, QuotationItem, Sale, SaleItem,
@@ -63,6 +65,44 @@ class BaseViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         """Auto-assign updated_by only where supported."""
         serializer.save(**self._get_audit_save_kwargs(serializer))
+
+
+class ParentBranchScopedMixin:
+    """
+    For child records (items, refunds) that have no branch of their own.
+
+    * Reads, updates and deletes see only rows whose parent is in a branch the
+      user may access (``parent_branch_lookup``); others answer 404.
+    * Writes may only attach a row to a parent the user may access: the
+      serializer's parent field (``parent_fields``) accepts only those ids,
+      so any other id is rejected as "does not exist".
+    """
+    parent_branch_lookup = None
+    parent_fields = ()
+
+    def scope_to_branch(self, queryset):
+        return branch_scoped_queryset(queryset, self.request.user, self.parent_branch_lookup)
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        target = getattr(serializer, 'child', serializer)
+        for name in self.parent_fields:
+            field = target.fields.get(name)
+            if field is not None and not field.read_only and getattr(field, 'queryset', None) is not None:
+                field.queryset = branch_scoped_queryset(field.queryset, self.request.user)
+        return serializer
+
+
+class BusinessWideAccessPermission(BasePermission):
+    """Data that spans every branch: ADMIN, MANAGER, superuser, or financial readers (read only)."""
+
+    message = 'This information covers the whole business and is limited to managers.'
+
+    def has_permission(self, request, view):
+        user = request.user
+        if has_business_wide_access(user):
+            return True
+        return request.method in permissions.SAFE_METHODS and user.has_permission_for('financial_reports', 'read')
 
 
 class CustomerViewSet(BaseViewSet):
@@ -265,15 +305,17 @@ class QuotationViewSet(BaseViewSet):
         return Response(serializer.data)
 
 
-class QuotationItemViewSet(BaseViewSet):
+class QuotationItemViewSet(ParentBranchScopedMixin, BaseViewSet):
     serializer_class = QuotationItemSerializer
+    parent_branch_lookup = 'quotation__branch'
+    parent_fields = ('quotation',)
     
     def get_queryset(self):
         """Optimized query with related quotations and products."""
-        queryset = QuotationItem.objects.select_related(
+        queryset = self.scope_to_branch(QuotationItem.objects.select_related(
             'quotation',
             'product'
-        ).order_by('quotation__created_at')
+        ).order_by('quotation__created_at'))
         
         # Filter by quotation
         quotation = self.request.query_params.get('quotation')
@@ -428,9 +470,23 @@ class SaleViewSet(BaseViewSet):
 
         Query params: date (YYYY-MM-DD, default today), status, payment_method,
         sold_by, branch, search, order (asc|desc), limit, offset.
+
+        A cashier (no ``sales_reports`` scope) gets today's report for their own
+        branch only (phone test 2026-12-10): any date, range or branch they ask
+        for is ignored. The report holds no cost or profit figures.
         """
-        require_scope(request.user, 'sales_reports')
-        return Response(build_daily_sales_report(request.user, request.query_params))
+        user = request.user
+        if getattr(user, 'role', None) == 'CASHIER' and not user.has_permission_for('sales_reports', 'read'):
+            from rest_framework.exceptions import PermissionDenied
+            if not user.branch_id:
+                raise PermissionDenied('You are not assigned to a branch. Ask the owner to set your branch.')
+            params = request.query_params.copy()
+            for key in ('date', 'start_date', 'end_date', 'branch'):
+                params.pop(key, None)
+            params['date'] = timezone.localdate().isoformat()
+            return Response(build_daily_sales_report(user, params))
+        require_scope(user, 'sales_reports')
+        return Response(build_daily_sales_report(user, request.query_params))
     
     @action(detail=True, methods=['post'])
     def confirm(self, request, pk=None):
@@ -976,15 +1032,17 @@ class SaleViewSet(BaseViewSet):
         }
 
 
-class SaleItemViewSet(BaseViewSet):
+class SaleItemViewSet(ParentBranchScopedMixin, BaseViewSet):
     serializer_class = SaleItemSerializer
+    parent_branch_lookup = 'sale__branch'
+    parent_fields = ('sale',)
     
     def get_queryset(self):
         """Optimized query with related sales and products."""
-        queryset = SaleItem.objects.select_related(
+        queryset = self.scope_to_branch(SaleItem.objects.select_related(
             'sale',
             'product'
-        ).order_by('sale__created_at')
+        ).order_by('sale__created_at'))
         
         # Filter by sale
         sale = self.request.query_params.get('sale')
@@ -1096,15 +1154,17 @@ class LaybyViewSet(BaseViewSet):
         return Response(serializer.data)
 
 
-class LaybyItemViewSet(BaseViewSet):
+class LaybyItemViewSet(ParentBranchScopedMixin, BaseViewSet):
     serializer_class = LaybyItemSerializer
+    parent_branch_lookup = 'layby__branch'
+    parent_fields = ('layby',)
     
     def get_queryset(self):
         """Optimized query with related layby and product."""
-        queryset = LaybyItem.objects.select_related(
+        queryset = self.scope_to_branch(LaybyItem.objects.select_related(
             'layby',
             'product'
-        ).order_by('layby__created_at')
+        ).order_by('layby__created_at'))
         
         # Filter by layby
         layby = self.request.query_params.get('layby')
@@ -1161,15 +1221,17 @@ class LaybyPaymentViewSet(BaseViewSet):
         )
 
 
-class LaybyRefundViewSet(BaseViewSet):
+class LaybyRefundViewSet(ParentBranchScopedMixin, BaseViewSet):
     serializer_class = LaybyRefundSerializer
+    parent_branch_lookup = 'layby__branch'
+    parent_fields = ('layby',)
     
     def get_queryset(self):
         """Optimized query with related layby."""
-        queryset = LaybyRefund.objects.select_related(
+        queryset = self.scope_to_branch(LaybyRefund.objects.select_related(
             'layby',
             'created_by'
-        ).order_by('-created_at')
+        ).order_by('-created_at'))
         
         # Filter by layby
         layby = self.request.query_params.get('layby')
@@ -1190,8 +1252,15 @@ class LaybyRefundViewSet(BaseViewSet):
 
 
 class DailyReconciliationViewSet(BaseViewSet):
-    """ViewSet for managing daily reconciliation reports."""
+    """
+    ViewSet for managing daily reconciliation reports.
+
+    A reconciliation totals every branch's sales for the day, so it is
+    business-wide data: ADMIN, MANAGER and superuser may read and write it,
+    financial readers (AUDITOR) may read it, and branch staff may do neither.
+    """
     serializer_class = DailyReconciliationSerializer
+    permission_classes = BaseViewSet.permission_classes + [BusinessWideAccessPermission]
     
     def get_queryset(self):
         """Optimized query with related users."""
@@ -1261,7 +1330,8 @@ class DailyReconciliationViewSet(BaseViewSet):
         try:
             task_result = generate_daily_reconciliation_task.delay(
                 user_id=request.user.id,
-                reconciliation_date=date_str
+                reconciliation_date=date_str,
+                business_id=current_business_id(),
             )
             
             return Response(
@@ -1536,11 +1606,20 @@ class ReturnItemViewSet(viewsets.ModelViewSet):
     """
     queryset = ReturnItem.objects.all()
     serializer_class = ReturnItemSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    # Before D11 any signed-in user could read and write every branch's return items.
+    permission_classes = [permissions.IsAuthenticated, ScopePermission]
+    permission_scope = 'sales'
     filter_backends = [DjangoFilterBackend, filters.SearchFilter]
     filterset_fields = ['return_record', 'product']
     search_fields = ['product__name', 'product__sku']
     ordering = ['-return_record__created_at']
+
+    def get_queryset(self):
+        return branch_scoped_queryset(
+            ReturnItem.objects.select_related('return_record', 'product'),
+            self.request.user,
+            'return_record__branch',
+        )
 
 
 

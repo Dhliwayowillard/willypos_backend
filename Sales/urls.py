@@ -22,6 +22,9 @@ router.register(r'reconciliations', DailyReconciliationViewSet, basename='daily-
 router.register(r'returns', ReturnViewSet, basename='return')
 router.register(r'return-items', ReturnItemViewSet, basename='return-item')
 
+from .discount_views import DiscountApprovalView
+
 urlpatterns = [
+    path('discount-approval/', DiscountApprovalView.as_view(), name='discount-approval'),
     path('', include(router.urls)),
 ]

@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError
+from Core.tenancy import TenantManager, business_fk
 from django.db import models
 from django.utils import timezone
 
@@ -18,8 +19,9 @@ class License(models.Model):
         ('lifetime', 'Lifetime'),
     ]
 
+    # free_trial is a maximum (2 POS devices, user decision 2026-12-09); older 1-device trials stay valid.
     PLAN_MACHINE_LIMITS = {
-        'free_trial': 1,
+        'free_trial': 2,
         'starter': 1,
         'business': 5,
         'enterprise': None,
@@ -31,6 +33,10 @@ class License(models.Model):
         'business': {'3_months', 'yearly', 'lifetime'},
         'enterprise': {'3_months', 'yearly', 'lifetime'},
     }
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
 
     license_key = models.CharField(max_length=255, unique=True, db_index=True)
     plan = models.CharField(max_length=20, choices=PLAN_CHOICES)
@@ -45,6 +51,9 @@ class License(models.Model):
     customer_name = models.CharField(max_length=255, blank=True)
     customer_email = models.EmailField(blank=True)
     notes = models.TextField(blank=True)
+    # D21: a suspension acts like expiry with no grace. Set and lifted by the platform admin only.
+    suspended_at = models.DateTimeField(null=True, blank=True)
+    suspended_reason = models.TextField(blank=True)
 
     class Meta:
         db_table = 'licensing_license'
@@ -84,20 +93,6 @@ class License(models.Model):
     def machine_limit_display(self):
         return 'Unlimited' if self.machine_limit is None else str(self.machine_limit)
 
-    @property
-    def registered_machine_count(self):
-        return self.registered_machines.filter(is_active=True).count()
-
-    @property
-    def machines_remaining(self):
-        if self.machine_limit is None:
-            return None
-        return max(0, self.machine_limit - self.registered_machine_count)
-
-    @property
-    def can_register_more_machines(self):
-        return self.machine_limit is None or self.registered_machine_count < self.machine_limit
-
     def clean(self):
         allowed_durations = self.VALID_DURATIONS.get(self.plan, set())
         if self.subscription_duration not in allowed_durations:
@@ -108,7 +103,9 @@ class License(models.Model):
             self.machine_limit = None
         elif self.machine_limit is None:
             self.machine_limit = plan_limit
-        elif plan_limit is not None and self.machine_limit != plan_limit:
+        elif plan_limit is not None and self.machine_limit != plan_limit and not (
+            self.plan == 'free_trial' and 1 <= self.machine_limit <= plan_limit
+        ):
             raise ValidationError('Machine limit does not match the selected plan.')
 
         if self.subscription_duration == 'lifetime':
@@ -121,33 +118,19 @@ class License(models.Model):
         super().save(*args, **kwargs)
 
 
-class MachineRegistration(models.Model):
-    license = models.ForeignKey(License, on_delete=models.CASCADE, related_name='registered_machines')
-    machine_fingerprint = models.CharField(max_length=256)
-    machine_name = models.CharField(max_length=255)
-    first_activation_date = models.DateTimeField(auto_now_add=True)
-    last_activation_date = models.DateTimeField(auto_now=True)
-    is_active = models.BooleanField(default=True)
-
-    class Meta:
-        db_table = 'licensing_machine_registration'
-        unique_together = ('license', 'machine_fingerprint')
-        indexes = [
-            models.Index(fields=['license', 'is_active']),
-            models.Index(fields=['machine_fingerprint', 'is_active']),
-        ]
-
-    def __str__(self):
-        return f'{self.machine_name} ({self.machine_fingerprint[:8]}...)'
-
-
 class LicenseRenewalAudit(models.Model):
     ACTION_SIGNED_RENEWAL = 'signed_renewal'
     ACTION_MANUAL_EXTENSION = 'manual_extension'
+    ACTION_SUSPENDED = 'suspended'
+    ACTION_REINSTATED = 'reinstated'
+    ACTION_RENEWAL_REQUESTED = 'renewal_requested'
 
     ACTION_CHOICES = [
         (ACTION_SIGNED_RENEWAL, 'Signed Renewal'),
         (ACTION_MANUAL_EXTENSION, 'Manual Extension'),
+        (ACTION_SUSPENDED, 'Suspended'),
+        (ACTION_REINSTATED, 'Reinstated'),
+        (ACTION_RENEWAL_REQUESTED, 'Renewal requested'),
     ]
 
     license = models.ForeignKey(License, on_delete=models.CASCADE, related_name='renewal_audits')
@@ -170,3 +153,37 @@ class LicenseRenewalAudit(models.Model):
 
     def __str__(self):
         return f'{self.license.license_key} - {self.action} - {self.created_at.isoformat()}'
+
+
+class LicenseRenewalRequest(models.Model):
+    """
+    Phase 7 (P7-3): the OWNER asks for a renewal from the app; the platform
+    administrator renews in the Django admin and marks the request done.
+    """
+
+    OPEN, DONE, CANCELLED = 'OPEN', 'DONE', 'CANCELLED'
+    STATUS_CHOICES = [(OPEN, 'Open'), (DONE, 'Done'), (CANCELLED, 'Cancelled')]
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()
+
+    license = models.ForeignKey(License, null=True, blank=True, on_delete=models.SET_NULL,
+                                related_name='renewal_requests')
+    requested_by = models.ForeignKey('Accounts.User', on_delete=models.PROTECT, related_name='+')
+    requested_plan = models.CharField(max_length=20, choices=License.PLAN_CHOICES, blank=True)
+    note = models.TextField(blank=True)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=OPEN, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    handled_at = models.DateTimeField(null=True, blank=True)
+    handled_note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(fields=['business'], condition=models.Q(status='OPEN'),
+                                    name='one_open_renewal_request_per_business'),
+        ]
+
+    def __str__(self):
+        return f'Renewal request {self.pk} ({self.status}) for business {self.business_id}'

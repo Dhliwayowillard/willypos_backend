@@ -238,7 +238,7 @@ def filtered_querysets(user, params, *, search_products=False):
         returns_base = branch_scoped_queryset(
             Return.objects.filter(
                 return_type='SALES', status__in=REFUNDABLE_RETURN_STATUSES,
-            ).select_related('sale'),
+            ).select_related('sale', 'sale__sold_by'),
             user,
         )
         if branch:

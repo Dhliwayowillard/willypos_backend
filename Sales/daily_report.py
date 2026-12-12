@@ -26,6 +26,7 @@ from rest_framework.exceptions import ValidationError
 
 from .models import Sale
 from .reporting import (
+    MAX_DAILY_SPAN_DAYS,
     REFUNDABLE_RETURN_STATUSES,
     ZERO,
     _money,
@@ -178,15 +179,97 @@ def _collections(rows):
     }
 
 
-def build_daily_sales_report(user, params):
-    """One page of the day's receipts plus the day's summary.
+def _resolve_period(params):
+    """Return ``(start, end)``: ``start_date``/``end_date`` range, or the single ``date`` (default today).
 
-    Query params: date (YYYY-MM-DD, default today), status, payment_method,
-    sold_by, branch, search (receipt, customer, product name/SKU/barcode),
-    order (``desc`` newest first, default; ``asc`` oldest first), limit
-    (1-100, default 25) and offset.
+    One bound alone means a single day; a range is limited to ``MAX_DAILY_SPAN_DAYS``.
     """
-    day = _parse_date(params.get('date'), 'date') or timezone.localdate()
+    start = _parse_date(params.get('start_date'), 'start_date')
+    end = _parse_date(params.get('end_date'), 'end_date')
+    if start or end:
+        start = start or end
+        end = end or start
+    else:
+        start = end = _parse_date(params.get('date'), 'date') or timezone.localdate()
+    if start > end:
+        raise ValidationError({'start_date': 'Start date cannot be after the end date.'})
+    if (end - start).days + 1 > MAX_DAILY_SPAN_DAYS:
+        raise ValidationError({'end_date': f'Choose a range of at most {MAX_DAILY_SPAN_DAYS} days.'})
+    return start, end
+
+
+def cashier_performance(data):
+    """Per-cashier totals over the whole filtered period (never limited to one page).
+
+    Computed from the same ``_period_data`` result as the summary, so the cashier
+    rows always add up to the summary figures. Refunds are credited to the cashier
+    who made the original sale. Pending and cancelled sales are only counted,
+    never valued.
+    """
+    def blank(cashier_id, name):
+        return {
+            'cashier_id': cashier_id, 'cashier_name': name, 'receipts': 0, 'units': 0,
+            'gross': ZERO, 'discounts': ZERO, 'refunds': ZERO,
+            'pending': 0, 'cancelled': 0,
+        }
+
+    rows = {}
+
+    def entry_for(sale):
+        cashier = sale.sold_by
+        name = (cashier.full_name or cashier.username) if cashier else 'Unassigned'
+        return rows.setdefault(sale.sold_by_id, blank(sale.sold_by_id, name))
+
+    for sale, figures in data['sales']:
+        entry = entry_for(sale)
+        if sale.status == Sale.COMPLETED:
+            entry['receipts'] += 1
+            entry['units'] += figures['units']
+            entry['gross'] += figures['gross']
+            entry['discounts'] += figures['discount']
+        elif sale.status == Sale.PENDING:
+            entry['pending'] += 1
+        elif sale.status == Sale.CANCELLED:
+            entry['cancelled'] += 1
+    for ret in data['returns']:
+        entry_for(ret.sale)['refunds'] += _refund_value(ret)
+
+    def finish(entry):
+        after_discounts = entry['gross'] - entry['discounts']
+        net = after_discounts - entry['refunds']
+        average = after_discounts / entry['receipts'] if entry['receipts'] else ZERO
+        return {
+            **entry,
+            'gross': _money(entry['gross']),
+            'discounts': _money(entry['discounts']),
+            'refunds': _money(entry['refunds']),
+            'net': _money(net),
+            'average_sale': _money(average),
+            '_net': net,
+        }
+
+    finished = sorted(
+        (finish(e) for e in rows.values()),
+        key=lambda e: (-e['_net'], e['cashier_name'].lower()),
+    )
+    for entry in finished:
+        del entry['_net']
+    return finished
+
+
+def build_daily_sales_report(user, params):
+    """One page of the period's receipts plus its summary and cashier performance.
+
+    Query params: date (YYYY-MM-DD, default today) or start_date / end_date
+    (a range of up to 62 days), status, payment_method, sold_by, branch, search
+    (receipt, customer, product name/SKU/barcode), order (``desc`` newest first,
+    default; ``asc`` oldest first), limit (1-100, default 25) and offset.
+
+    ``summary``, ``payment_breakdown`` and ``cashier_performance`` cover the
+    whole filtered period, not just the returned page. The cashier table ignores
+    the ``sold_by`` filter so every cashier stays visible while one is selected.
+    """
+    start, end = _resolve_period(params)
     limit = _int_param(params, 'limit', DEFAULT_LIMIT, 1, MAX_LIMIT)
     offset = _int_param(params, 'offset', 0, 0)
     ascending = (params.get('order') or '').lower() == 'asc'
@@ -194,14 +277,23 @@ def build_daily_sales_report(user, params):
     all_sales, sales_base, returns_base = filtered_querysets(
         user, params, search_products=True,
     )
-    data = _period_data(sales_base, returns_base, day, day)
+    data = _period_data(sales_base, returns_base, start, end)
     rows = list(reversed(data['sales'])) if ascending else data['sales']
+
+    if params.get('sold_by'):
+        everyone = {key: params.get(key) for key in params if key != 'sold_by'}
+        _, other_sales, other_returns = filtered_querysets(user, everyone, search_products=True)
+        cashier_data = _period_data(other_sales, other_returns, start, end)
+    else:
+        cashier_data = data
 
     page = rows[offset:offset + limit]
     prefetch_related_objects([sale for sale, _ in page], 'items__product', 'returns')
 
     return {
-        'date': day.isoformat(),
+        'date': start.isoformat(),
+        'start_date': start.isoformat(),
+        'end_date': end.isoformat(),
         'timezone': timezone.get_current_timezone_name(),
         'generated_at': timezone.localtime().isoformat(),
         'summary': {
@@ -209,6 +301,7 @@ def build_daily_sales_report(user, params):
             **_collections(data['sales']),
         },
         'payment_breakdown': _payment_breakdown(data['sales']),
+        'cashier_performance': cashier_performance(cashier_data),
         'count': len(rows),
         'limit': limit,
         'offset': offset,

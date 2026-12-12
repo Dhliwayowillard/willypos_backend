@@ -4,7 +4,10 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
+.hypothesis/
+.tox/
 .coverage
+.coverage.*
 htmlcov/
 
 # Virtual environments
@@ -18,18 +21,47 @@ env/
 !.env.example
 keys/
 *.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.crt
+*.csr
 
 # Runtime data
 logs/
 *.log
+*.log.[0-9]*
 media/
+staticfiles/
 backups/
 *.sqlite3
+*.sqlite3-journal
+
+# Database dumps, exports and archives: never commit production data
+# (production copies for the migration rehearsal stay in ~/willypos-backups).
+*.dump
+*.dump.sha256
+*.backup
+*.sql.gz
+*.tgz
+*.tar
+*.tar.gz
+*.zip
+*.csv
+*.xlsx
 
 # Celery
 celerybeat-schedule*
+celerybeat.pid
+
+# Claude Code local settings
+.claude/settings.local.json
 
 # Editors and OS
 .idea/
 .vscode/
+*.swp
+*~
 .DS_Store
+Thumbs.db

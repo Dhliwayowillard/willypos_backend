@@ -1,16 +1,15 @@
+import logging
+
 from django.db.models.signals import post_save
 from django.dispatch import receiver
+
 from .models import License
-from django.utils import timezone
+
+logger = logging.getLogger(__name__)
 
 
 @receiver(post_save, sender=License)
 def log_license_change(sender, instance, created, **kwargs):
-    """Log license creation or updates"""
+    """Log licence creation. The licence key is never written to logs."""
     if created:
-        print(f"[LICENSING] New license created: {instance.license_key} ({instance.plan})")
-    else:
-        if instance.activated_at and not License.objects.filter(
-            pk=instance.pk, activated_at__isnull=True
-        ):
-            print(f"[LICENSING] License activated: {instance.license_key}")
+        logger.info('Licence created: id=%s business=%s plan=%s', instance.pk, instance.business_id, instance.plan)

@@ -12,8 +12,13 @@ logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
-def _get_stock_alert_recipients():
-    return User.objects.filter(role=User.MANAGER, is_active=True)
+def _get_stock_alert_recipients(stock=None):
+    # Managers of the stock's own business only.
+    from Core.tenancy import business_context, business_managers
+    if stock is not None and getattr(stock, 'business_id', None):
+        with business_context(stock.business_id):
+            return list(business_managers(User))
+    return list(business_managers(User))
 
 
 def _has_existing_stock_alert(notification_type, stock):
@@ -86,7 +91,7 @@ def create_stock_alert_on_threshold_change(sender, instance, created, **kwargs):
         'reorder_level': instance.product.reorder_level,
     }
 
-    for manager in _get_stock_alert_recipients():
+    for manager in _get_stock_alert_recipients(instance):
         try:
             notification = create_notification(
                 user=manager,

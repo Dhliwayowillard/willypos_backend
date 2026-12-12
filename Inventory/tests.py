@@ -156,10 +156,19 @@ class StockAdjustmentTests(TestCase):
 		self.assertIsNone(product.bundle_price)
 
 	def test_stock_reconciliation(self):
-		# Reconcile StockTransaction deltas with Stock quantity
+		# Reconcile StockTransaction deltas with Stock quantity.
+		# Use a separate location: setUp already holds a (product, location) row with 10 units,
+		# and the sum of deltas only equals the quantity when the row starts at zero.
+		empty_location = Location.objects.create(
+			branch=self.branch,
+			name='Back Store',
+			address='Aisle 9',
+			created_by=self.user,
+			updated_by=self.user,
+		)
 		new_stock = Stock.objects.create(
 			product=self.product,
-			location=self.location,
+			location=empty_location,
 			quantity=0,
 			reserved_quantity=0,
 		)
@@ -179,7 +188,10 @@ class StockAdjustmentTests(TestCase):
 		)
 		
 		# Sum of transactions should equal the current quantity
-		total_delta = sum(t.quantity for t in StockTransaction.objects.filter(stock=new_stock))
+		total_delta = sum(
+			t.quantity
+			for t in StockTransaction.objects.filter(product=self.product, location=empty_location)
+		)
 		new_stock.refresh_from_db()
 		self.assertEqual(new_stock.quantity, total_delta)
 

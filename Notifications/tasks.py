@@ -15,6 +15,7 @@ from .models import (
     NotificationLevel,
 )
 from .services import create_notification
+from Core.tenancy import business_managers, in_business_of, per_business
 from Sales.models import Sale, Layby, LaybyPayment, DailyReconciliation
 from Inventory.models import Stock
 
@@ -23,7 +24,8 @@ User = get_user_model()
 
 
 def _get_manager_users():
-    return User.objects.filter(role=User.MANAGER, is_active=True)
+    # Managers of the business the task is running for (never another business's).
+    return business_managers(User)
 
 
 def _has_existing_alert(notification_type, related_object_type, related_object_id):
@@ -58,6 +60,7 @@ def _build_stock_notification_message(stock, notification_type):
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=300)
+@per_business
 def generate_stock_level_alerts(self) -> dict:
     created_count = 0
     stocks = Stock.objects.select_related('product', 'location').all()
@@ -104,6 +107,7 @@ def generate_stock_level_alerts(self) -> dict:
 
 
 @shared_task(bind=True, max_retries=1, default_retry_delay=60)
+@in_business_of('Notifications.Notification', kwarg='notification_id')
 def dispatch_notification_task(self, notification_id: int) -> dict:
     try:
         notification = Notification.objects.get(id=notification_id)
@@ -139,6 +143,7 @@ def dispatch_notification_task(self, notification_id: int) -> dict:
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=300)
+@per_business
 def daily_sales_summary_alert_task(self, summary_date=None) -> dict:
     if summary_date is None:
         summary_date = timezone.now().date()
@@ -200,6 +205,7 @@ def daily_sales_summary_alert_task(self, summary_date=None) -> dict:
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=300)
+@per_business
 def layby_payment_due_reminder_task(self, reminder_days=None) -> dict:
     reminder_days = int(
         reminder_days if reminder_days is not None else
@@ -248,6 +254,7 @@ def layby_payment_due_reminder_task(self, reminder_days=None) -> dict:
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=300)
+@per_business
 def layby_overdue_alert_task(self) -> dict:
     today = timezone.now().date()
     laybys = Layby.objects.filter(
@@ -289,6 +296,7 @@ def layby_overdue_alert_task(self) -> dict:
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=300)
+@per_business
 def cash_mismatch_alert_task(self, threshold=None) -> dict:
     threshold = Decimal(str(
         threshold if threshold is not None else

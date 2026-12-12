@@ -5,11 +5,24 @@ from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from Core.models import AuditLog
+from Core.rls import platform_function
 
 
 _state = local()
 TRACKED_APPS = {'Accounts', 'Core', 'Expenses', 'Inventory', 'Notifications', 'Sales'}
 IGNORED_FIELDS = {'created_at', 'updated_at', 'last_login'}
+
+# Fields whose values must never be copied into the audit log, which managers,
+# inventory controllers, sales staff and auditors can all read. A change to
+# one is still recorded, with REDACTED in place of the old and new values.
+SENSITIVE_FIELDS = {
+    'password',
+    'totp_secret',
+    'pending_totp_secret',
+    'recovery_code_hashes',
+    'last_totp_step',
+}
+REDACTED = '[redacted]'
 
 
 def set_current_user(user):
@@ -39,6 +52,13 @@ def _serialize_value(value):
         return str(value)
 
 
+def _redacted_marker(value):
+    """Keep "was set / was empty" visible without the value itself."""
+    if value in (None, '', [], {}, 0):
+        return value
+    return REDACTED
+
+
 def _snapshot(instance):
     snapshot = {}
     for field in instance._meta.concrete_fields:
@@ -47,6 +67,36 @@ def _snapshot(instance):
         value = field.value_from_object(instance)
         snapshot[field.name] = _serialize_value(value)
     return snapshot
+
+
+def _redact_changes(changes):
+    for field in SENSITIVE_FIELDS.intersection(changes):
+        change = changes[field]
+        if isinstance(change, dict):
+            changes[field] = {
+                'from': _redacted_marker(change.get('from')),
+                'to': _redacted_marker(change.get('to')),
+            }
+        else:
+            changes[field] = REDACTED
+    return changes
+
+
+def scrub_audit_changes(queryset):
+    """
+    Redact sensitive values already stored in audit log entries.
+    Idempotent; returns the number of entries rewritten.
+    """
+    updated = 0
+    for log in queryset.only('pk', 'changes').iterator():
+        changes = log.changes
+        if not isinstance(changes, dict) or not SENSITIVE_FIELDS.intersection(changes):
+            continue
+        scrubbed = _redact_changes(json.loads(json.dumps(changes)))
+        if scrubbed != changes:
+            queryset.model.objects.filter(pk=log.pk).update(changes=scrubbed)
+            updated += 1
+    return updated
 
 
 def _resolve_actor(instance, created):
@@ -82,6 +132,7 @@ def capture_pre_save_state(sender, instance, **kwargs):
 
 
 @receiver(post_save, dispatch_uid='core_audit_post_save')
+@platform_function  # D13: the audit row carries the business of the object, not of the caller
 def log_model_save(sender, instance, created, **kwargs):
     if not _should_track(sender):
         return
@@ -106,6 +157,7 @@ def log_model_save(sender, instance, created, **kwargs):
 
     if not changes:
         return
+    _redact_changes(changes)
 
     actor = _resolve_actor(instance, created)
     AuditLog.objects.create(
@@ -120,6 +172,7 @@ def log_model_save(sender, instance, created, **kwargs):
 
 
 @receiver(post_delete, dispatch_uid='core_audit_post_delete')
+@platform_function
 def log_model_delete(sender, instance, **kwargs):
     if not _should_track(sender):
         return

@@ -100,9 +100,11 @@ class SellingPriceOverrideTests(TestCase):
         response = self._post(self.manager, [self._item(self.exact, '2.75')])
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
 
+    # Since 2026-12-11 a price below the bundle floor needs a manager, admin
+    # or owner (Sales/test_discount_approval.py); a cashier is refused.
     def test_price_below_minimum_is_rejected_with_structured_error(self):
-        response = self._post(self.manager, [self._item(self.exact, '2.49')])
-        self._assert_rejected(response, 'price_below_minimum')
+        response = self._post(self.cashier, [self._item(self.exact, '2.49')])
+        self._assert_rejected(response, 'discount_needs_approval', status.HTTP_403_FORBIDDEN)
         line = response.data['items'][0]
         self.assertEqual(line['index'], 0)
         self.assertEqual(line['product_id'], self.exact.id)
@@ -112,11 +114,11 @@ class SellingPriceOverrideTests(TestCase):
 
     def test_rounded_up_floor_boundary(self):
         self._assert_rejected(
-            self._post(self.manager, [self._item(self.bundled, '1.66')]),
-            'price_below_minimum',
+            self._post(self.cashier, [self._item(self.bundled, '1.66')]),
+            'discount_needs_approval', status.HTTP_403_FORBIDDEN,
         )
         self.assertEqual(
-            self._post(self.manager, [self._item(self.bundled, '1.67')]).status_code,
+            self._post(self.cashier, [self._item(self.bundled, '1.67')]).status_code,
             status.HTTP_201_CREATED,
         )
 
@@ -130,11 +132,11 @@ class SellingPriceOverrideTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
 
     def test_one_bad_line_rejects_the_whole_sale(self):
-        response = self._post(self.manager, [
+        response = self._post(self.cashier, [
             self._item(self.plain, '1.00'),
             self._item(self.exact, '1.00'),
         ])
-        self._assert_rejected(response, 'price_below_minimum')
+        self._assert_rejected(response, 'discount_needs_approval', status.HTTP_403_FORBIDDEN)
         self.assertEqual([i['index'] for i in response.data['items']], [1])
 
     # --- malformed input --------------------------------------------------
@@ -148,8 +150,9 @@ class SellingPriceOverrideTests(TestCase):
     # --- permissions ------------------------------------------------------
 
     def test_unauthorised_user_cannot_override_price(self):
+        # 50% off: beyond the 20% a cashier may give alone.
         response = self._post(self.cashier, [self._item(self.plain, '0.50')])
-        self._assert_rejected(response, 'price_override_forbidden', status.HTTP_403_FORBIDDEN)
+        self._assert_rejected(response, 'discount_needs_approval', status.HTTP_403_FORBIDDEN)
 
     def test_unauthorised_user_cannot_raise_price_either(self):
         response = self._post(self.cashier, [self._item(self.plain, '1.50')])
@@ -167,10 +170,10 @@ class SellingPriceOverrideTests(TestCase):
         request = self.factory.patch(
             f'/api/sales/sale-items/{item.id}/', {'quantity': 1, 'unit_price': '1.00'}, format='json',
         )
-        force_authenticate(request, user=self.manager)
+        force_authenticate(request, user=self.cashier)
         response = view(request, pk=item.id)
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
-        self.assertEqual(response.data['code'], 'price_below_minimum')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN, response.data)
+        self.assertEqual(response.data['code'], 'discount_needs_approval')
 
         request = self.factory.patch(
             f'/api/sales/sale-items/{item.id}/', {'quantity': 1, 'unit_price': '2.00'}, format='json',
@@ -219,7 +222,7 @@ class SellingPriceOverrideTests(TestCase):
         )
 
     def test_rejected_sale_writes_no_override_audit(self):
-        self._post(self.manager, [self._item(self.exact, '1.00')])
+        self._post(self.cashier, [self._item(self.exact, '1.00')])
         self.assertFalse(
             AuditLog.objects.filter(object_repr__startswith='Price override').exists()
         )

@@ -13,7 +13,7 @@ import struct
 import time
 from urllib.parse import quote
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from django.conf import settings
 
 TOTP_STEP_SECONDS = 30
@@ -22,9 +22,46 @@ TOTP_WINDOW = 1  # accept one step either side to tolerate clock drift
 ISSUER = 'Willy POS'
 
 
-def _fernet() -> Fernet:
-    digest = hashlib.sha256(f'willypos-2fa:{settings.SECRET_KEY}'.encode()).digest()
+# ---------------------------------------------------------------------------
+# Keys
+#
+# Secrets are encrypted with TWO_FACTOR_ENCRYPTION_KEY. Before it existed the
+# key was derived from SECRET_KEY, so rotating SECRET_KEY silently broke every
+# user's 2FA. That legacy key is still accepted for reading (and for matching
+# old recovery-code hashes) so nothing breaks when the new key is introduced;
+# `manage.py rotate_two_factor_key` re-encrypts stored secrets under it.
+# ---------------------------------------------------------------------------
+
+
+def _dedicated_key() -> str:
+    return (getattr(settings, 'TWO_FACTOR_ENCRYPTION_KEY', '') or '').strip()
+
+
+def _derive_fernet(material: str) -> Fernet:
+    digest = hashlib.sha256(material.encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _legacy_fernet() -> Fernet:
+    return _derive_fernet(f'willypos-2fa:{settings.SECRET_KEY}')
+
+
+def _fernet() -> MultiFernet:
+    """Encrypts with the dedicated key when configured; decrypts with either."""
+    key = _dedicated_key()
+    if key:
+        return MultiFernet([_derive_fernet(f'willypos-2fa-key:{key}'), _legacy_fernet()])
+    return MultiFernet([_legacy_fernet()])
+
+
+def rotate_secret(token: str) -> str:
+    """Re-encrypt ``token`` under the current primary key (no-op if already)."""
+    if not token:
+        return token
+    try:
+        return _fernet().rotate(token.encode()).decode()
+    except InvalidToken:
+        return token
 
 
 def encrypt_secret(plain: str) -> str:
@@ -90,10 +127,23 @@ def _normalise_recovery_code(code: str) -> str:
     return (code or '').strip().lower().replace('-', '').replace(' ', '')
 
 
+def _recovery_hash_keys() -> list[bytes]:
+    """Current key first; the legacy SECRET_KEY-based key is still accepted."""
+    keys = []
+    dedicated = _dedicated_key()
+    if dedicated:
+        keys.append(f'willypos-recovery-key:{dedicated}'.encode())
+    keys.append(f'willypos-recovery:{settings.SECRET_KEY}'.encode())
+    return keys
+
+
+def _keyed_hash(key: bytes, code: str) -> str:
+    return hmac.new(key, _normalise_recovery_code(code).encode(), hashlib.sha256).hexdigest()
+
+
 def hash_recovery_code(code: str) -> str:
     """Keyed hash; codes carry ~50 bits of entropy so a fast hash is adequate."""
-    key = f'willypos-recovery:{settings.SECRET_KEY}'.encode()
-    return hmac.new(key, _normalise_recovery_code(code).encode(), hashlib.sha256).hexdigest()
+    return _keyed_hash(_recovery_hash_keys()[0], code)
 
 
 def generate_recovery_codes(count: int = RECOVERY_CODE_COUNT) -> list[str]:
@@ -109,11 +159,12 @@ def consume_recovery_code(hashes: list[str], code: str):
     normalised = _normalise_recovery_code(code)
     if len(normalised) != 10:
         return None
-    candidate = hash_recovery_code(normalised)
+    candidates = [_keyed_hash(key, normalised) for key in _recovery_hash_keys()]
     matched = None
     for stored in hashes:
-        if hmac.compare_digest(stored, candidate):
-            matched = stored
+        for candidate in candidates:
+            if hmac.compare_digest(stored, candidate):
+                matched = stored
     if matched is None:
         return None
     remaining = list(hashes)

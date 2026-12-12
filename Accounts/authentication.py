@@ -18,6 +18,11 @@ class ActivityTokenAuthentication(TokenAuthentication):
     """
 
     def authenticate_credentials(self, key):
+        from .device_sessions import authenticate_session_key, is_session_key  # lazily: app registry
+
+        if is_session_key(key):
+            # Phase 5 device-bound session: bound to user, device and business.
+            return authenticate_session_key(key)
         user, token = super().authenticate_credentials(key)
 
         from .models import UserSecurity  # imported lazily: app registry
@@ -40,3 +45,16 @@ class ActivityTokenAuthentication(TokenAuthentication):
             UserSecurity.objects.filter(pk=security.pk).update(last_activity_at=now)
 
         return user, token
+
+    def authenticate(self, request):
+        result = super().authenticate(request)
+        if result is not None:
+            # AuditUserMiddleware runs before DRF authenticates the token, so
+            # it only sees session users. Record the token user here so audit
+            # entries name who made the change. The middleware clears it at
+            # the end of the request.
+            from Core.audit import set_current_user  # imported lazily: app registry
+
+            set_current_user(result[0])
+        return result
+

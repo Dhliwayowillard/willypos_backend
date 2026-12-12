@@ -1,4 +1,5 @@
 import uuid
+from Core.tenancy import TenantManager, business_fk
 
 from django.db import models
 from django.core.exceptions import ValidationError
@@ -15,13 +16,16 @@ class Customer(BaseSyncModel):
     Customer entity for tracking client information.
     Supports both retail and wholesale customers.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     name = models.CharField(
         max_length=255,
         db_index=True,
         help_text="Customer name"
     )
     email = models.EmailField(
-        unique=True,
         help_text="Email address (unique per customer)"
     )
     phone = models.CharField(
@@ -54,6 +58,9 @@ class Customer(BaseSyncModel):
     )
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(models.F('business'), models.functions.Lower('email'), name='unique_customer_email_per_business'),
+        ]
         ordering = ['name']
         indexes = [
             models.Index(fields=['name']),
@@ -96,6 +103,10 @@ class Quotation(BaseSyncModel):
         (CONVERTED, "Converted to Invoice"),
     )
 
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     customer = models.ForeignKey(
         Customer,
         on_delete=models.PROTECT,
@@ -126,7 +137,6 @@ class Quotation(BaseSyncModel):
     )
     reference = models.CharField(
         max_length=100,
-        unique=True,
         db_index=True,
         help_text="Quotation reference number"
     )
@@ -192,6 +202,7 @@ class Quotation(BaseSyncModel):
             models.Index(fields=['is_converted']),
         ]
         constraints = [
+            models.UniqueConstraint(fields=['business', 'reference'], name='unique_quotation_reference_per_business'),
             models.CheckConstraint(
                 condition=(
                     models.Q(is_converted=False, invoice__isnull=True, legacy_sale__isnull=True)
@@ -225,6 +236,10 @@ class Quotation(BaseSyncModel):
 
 
 class QuotationItem(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     client_id = models.UUIDField(unique=True, null=True, blank=True, db_index=True)
     """
     Line items for a quotation.
@@ -344,6 +359,10 @@ class Sale(BaseSyncModel):
         db_index=True,
         help_text="POS terminal that created this sale (browser tab UUID)"
     ) the terminal_id field is removed to simplify the model and avoid issues with multiple terminals."""
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
 
     customer = models.ForeignKey(
         Customer,
@@ -529,6 +548,10 @@ class Sale(BaseSyncModel):
 
 
 class SaleItem(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     client_id = models.UUIDField(unique=True, null=True, blank=True, db_index=True)
     """
     Individual line items in a sale.
@@ -703,6 +726,10 @@ class Invoice(BaseSyncModel):
     }
     EDITABLE_STATUSES = frozenset({DRAFT, PENDING_APPROVAL})
 
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     reference = models.CharField(
         max_length=100,
         unique=True,
@@ -821,6 +848,10 @@ class Invoice(BaseSyncModel):
 
 class InvoiceItem(models.Model):
     """Line item of an invoice. Prices are fixed at invoice time."""
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     invoice = models.ForeignKey(
         Invoice,
         on_delete=models.CASCADE,
@@ -982,6 +1013,10 @@ class Layby(BaseSyncModel):
         (REFUNDED, "Cancelled & Refunded"),
     )
 
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     customer = models.ForeignKey(
         Customer,
         on_delete=models.PROTECT,
@@ -1078,6 +1113,10 @@ class Layby(BaseSyncModel):
 
 
 class LaybyItem(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     client_id = models.UUIDField(unique=True, null=True, blank=True, db_index=True)
     """
     Products held under a layby agreement.
@@ -1145,6 +1184,10 @@ class LaybyPayment(BaseSyncModel):
         ('OTHER', 'Other'),
     )
     
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     layby = models.ForeignKey(
         Layby,
         on_delete=models.CASCADE,
@@ -1215,6 +1258,11 @@ class LaybyRefund(BaseModel):
     Refund records for cancelled laybys.
     Audit trail of refund calculations and penalties.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
+    client_id = models.UUIDField(unique=True, null=True, blank=True)
     layby = models.OneToOneField(
         Layby,
         on_delete=models.PROTECT,
@@ -1287,6 +1335,10 @@ class DailyReconciliation(BaseModel):
     Reconciles cash, cards, cheques, and transfers received.
     Required for end-of-day variance calculation.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     reconciliation_date = models.DateField(
         auto_now_add=True,
         db_index=True,
@@ -1480,9 +1532,13 @@ class Return(BaseModel):
         ('COMPLETED', 'Completed'),
     )
     
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
+    client_id = models.UUIDField(unique=True, null=True, blank=True)
     return_number = models.CharField(
         max_length=100,
-        unique=True,
         db_index=True,
         help_text="Unique return reference number"
     )
@@ -1612,6 +1668,7 @@ class Return(BaseModel):
             models.Index(fields=['created_at']),
         ]
         constraints = [
+            models.UniqueConstraint(fields=['business', 'return_number'], name='unique_return_number_per_business'),
             models.CheckConstraint(
                 condition=models.Q(total_amount__gte=0),
                 name='return_amount_non_negative'
@@ -1725,6 +1782,11 @@ class ReturnItem(models.Model):
     Individual items in a return.
     Tracks what products are being returned and quantities.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
+    client_id = models.UUIDField(unique=True, null=True, blank=True)
     return_record = models.ForeignKey(
         Return,
         on_delete=models.CASCADE,
@@ -1777,9 +1839,18 @@ from django.dispatch import receiver
 def generate_return_number(sender, instance, **kwargs):
     """Auto-generate return number if not provided."""
     if not instance.return_number:
+        from Core.models import BusinessSequence
+        from Core.tenancy import resolve_business
+        from django.db import transaction
+        resolve_business(instance)
         timestamp = timezone.now().strftime('%Y%m%d%H%M%S')
         type_prefix = 'SR' if instance.return_type == 'SALES' else 'PR'
-        count = Return.objects.count() + 1
+        business_id = instance.business_id
+        with transaction.atomic():
+            count = BusinessSequence.allocate(
+                business_id, BusinessSequence.RETURN,
+                start=lambda: Return.objects.filter(business_id=business_id).count() + 1,
+            )
         instance.return_number = f"{type_prefix}-{timestamp}-{count:04d}"
 
 
@@ -1787,6 +1858,15 @@ def generate_return_number(sender, instance, **kwargs):
 def generate_quotation_reference(sender, instance, **kwargs):
     """Auto-generate quotation reference if not provided."""
     if not instance.reference:
+        from Core.models import BusinessSequence
+        from Core.tenancy import resolve_business
+        from django.db import transaction
+        resolve_business(instance)
         timestamp = timezone.now().strftime('%Y%m%d%H%M%S')
-        count = Quotation.objects.count() + 1
+        business_id = instance.business_id
+        with transaction.atomic():
+            count = BusinessSequence.allocate(
+                business_id, BusinessSequence.QUOTATION,
+                start=lambda: Quotation.objects.filter(business_id=business_id).count() + 1,
+            )
         instance.reference = f"QT-{timestamp}-{count:04d}"

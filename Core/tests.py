@@ -45,17 +45,26 @@ class BackupApiTests(TestCase):
         self.addCleanup(patcher.stop)
 
         self.backups = Path(self._tmp.name) / 'backups'
+        # Backups are platform-only (Phase 0): the operator is the superuser.
         self.manager = make_user('mgr@example.com', User.MANAGER)
+        self.manager.is_superuser = True
+        self.manager.save(update_fields=['is_superuser'])
         self.client = APIClient()
         self.client.force_authenticate(self.manager)
 
     # -- permissions -------------------------------------------------------
     def test_non_managers_are_forbidden(self):
-        self.client.force_authenticate(make_user('sales@example.com', User.SALES))
-        self.assertEqual(self.client.get(f'{BASE}/status/').status_code, 403)
-        self.assertEqual(self.client.post(f'{BASE}/backup_now/', {}, format='json').status_code, 403)
-        self.assertEqual(self.client.post(f'{BASE}/schedule/', {}, format='json').status_code, 403)
-        self.assertEqual(self.client.get(f'{BASE}/download/?file=x.json').status_code, 403)
+        for email, role in (
+            ('sales@example.com', User.SALES),
+            ('business-manager@example.com', User.MANAGER),
+            ('business-admin@example.com', User.ADMIN),
+        ):
+            with self.subTest(role=role):
+                self.client.force_authenticate(make_user(email, role))
+                self.assertEqual(self.client.get(f'{BASE}/status/').status_code, 403)
+                self.assertEqual(self.client.post(f'{BASE}/backup_now/', {}, format='json').status_code, 403)
+                self.assertEqual(self.client.post(f'{BASE}/schedule/', {}, format='json').status_code, 403)
+                self.assertEqual(self.client.get(f'{BASE}/download/?file=x.json').status_code, 403)
 
     # -- backup now / status ----------------------------------------------
     def test_backup_now_creates_file_and_appears_in_status(self):
@@ -178,7 +187,8 @@ class BackupApiTests(TestCase):
         with mock.patch('Core.views.call_command', side_effect=explode):
             response = self.client.post(f'{BASE}/restore_backup/', self._upload(), format='multipart')
         self.assertEqual(response.status_code, 400)
-        self.assertIn('bad data', response.data['detail'])
+        # The exception text goes to the server log and event log, not the client.
+        self.assertNotIn('bad data', response.data['detail'])
         self.assertEqual(list(self.backups.glob('restore-*')), [])
         events = json.loads((self.backups / 'backup_events.json').read_text())
         self.assertEqual(events[0]['outcome'], 'FAILED')

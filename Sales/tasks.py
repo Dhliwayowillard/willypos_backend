@@ -5,6 +5,7 @@ Handles asynchronous inventory deduction and verification for completed sales.
 
 import logging
 from celery import shared_task
+from Core.tenancy import in_business_of
 from django.db import transaction
 from .models import Sale
 from Inventory.models import Stock, Location
@@ -76,7 +77,8 @@ def _complete_sale_inventory(sale_id: int) -> dict:
                 else:
                     try:
                         User = get_user_model()
-                        managers = list(User.objects.filter(role=User.MANAGER, is_active=True))
+                        from Core.tenancy import business_managers
+                        managers = list(business_managers(User))
 
                         # also notify the salesperson who processed the sale
                         recipients = {m.id: m for m in managers}
@@ -201,6 +203,7 @@ def _complete_sale_inventory(sale_id: int) -> dict:
     default_retry_delay=2,
     time_limit=300  # 5 minutes hard limit
 )
+@in_business_of('Sales.Sale', kwarg='sale_id')
 def complete_sale_inventory_task(self, sale_id: int) -> dict:
     try:
         return _complete_sale_inventory(sale_id)
@@ -223,7 +226,19 @@ def complete_sale_inventory_task(self, sale_id: int) -> dict:
     default_retry_delay=5,
     time_limit=600  # 10 minutes hard limit
 )
-def generate_daily_reconciliation_task(self, user_id: int, reconciliation_date=None) -> dict:
+def generate_daily_reconciliation_task(self, user_id: int, reconciliation_date=None, business_id=None) -> dict:
+    """Scoped to ``business_id`` (or the preparing user's business); totals never mix businesses."""
+    from Core.tenancy import business_context, resolve_user_business
+    from Accounts.models import User as _User
+    if business_id is None:
+        business_id = resolve_user_business(_User.objects.filter(pk=user_id).first())
+    if business_id is None:
+        return {'success': False, 'error': 'The user has no business.'}
+    with business_context(business_id):
+        return _generate_daily_reconciliation(self, user_id, reconciliation_date)
+
+
+def _generate_daily_reconciliation(self, user_id: int, reconciliation_date=None) -> dict:
     """
     Async task to generate end-of-day reconciliation report.
     

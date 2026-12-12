@@ -11,6 +11,7 @@ to the day it was approved.
 import logging
 from collections import OrderedDict
 
+from Core.tenancy import inherit_business
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status
@@ -117,7 +118,7 @@ def _clean_items(items, kept_list_prices=None):
             'product': product,
             'quantity': raw['quantity'],
             'unit_price': raw['unit_price'],
-            'list_price': kept_list_prices.get(product.pk, product.selling_price),
+            'list_price': raw.get('list_price') or kept_list_prices.get(product.pk, product.selling_price),
             'discount_percentage': raw.get('discount_percentage') or 0,
             'discount_amount': raw.get('discount_amount') or 0,
         })
@@ -125,8 +126,13 @@ def _clean_items(items, kept_list_prices=None):
 
 
 def create_invoice(*, customer, items, user, branch=None, pos_terminal=None, notes='',
-                   quotation=None, submit=True):
-    """Create an invoice (and its lines) without touching stock or reports."""
+                   quotation=None, submit=True, client_id=None, reference=None,
+                   device_id='', source_device=''):
+    """Create an invoice (and its lines) without touching stock or reports.
+
+    ``client_id``, ``reference``, ``device_id`` and ``source_device`` are only
+    given for invoices made on a phone (Sync v2).
+    """
     if not customer.is_active:
         raise InvoiceWorkflowError(
             'customer_inactive',
@@ -137,7 +143,10 @@ def create_invoice(*, customer, items, user, branch=None, pos_terminal=None, not
 
     with transaction.atomic():
         invoice = Invoice.objects.create(
-            reference=Invoice.generate_reference(),
+            reference=reference or Invoice.generate_reference(),
+            **({'client_id': client_id} if client_id else {}),
+            device_id=device_id or None,
+            source_device=source_device or None,
             status=target,
             customer=customer,
             branch=branch or getattr(user, 'branch', None),
@@ -146,7 +155,7 @@ def create_invoice(*, customer, items, user, branch=None, pos_terminal=None, not
             created_by=user,
             updated_by=user,
         )
-        InvoiceItem.objects.bulk_create([InvoiceItem(invoice=invoice, **line) for line in cleaned])
+        InvoiceItem.objects.bulk_create(inherit_business(invoice, [InvoiceItem(invoice=invoice, **line) for line in cleaned]))
         record_history(
             invoice, InvoiceStatusHistory.CREATED, user, to_status=target,
             detail={'quotation': quotation.reference if quotation else None},
@@ -179,7 +188,7 @@ def update_invoice(invoice_id, user, *, customer=None, items=None, notes=None):
                 if line.list_price is not None
             })
             invoice.items.all().delete()
-            InvoiceItem.objects.bulk_create([InvoiceItem(invoice=invoice, **line) for line in cleaned])
+            InvoiceItem.objects.bulk_create(inherit_business(invoice, [InvoiceItem(invoice=invoice, **line) for line in cleaned]))
             changed.append('items')
         if changed:
             invoice.updated_by = user
@@ -329,7 +338,7 @@ def _create_sale(invoice, user, now):
             bundle_quantity=bundle_quantity, bundle_price=bundle_price,
             list_price=item.list_price,
         ))
-    SaleItem.objects.bulk_create(lines)
+    SaleItem.objects.bulk_create(inherit_business(sale, lines))
     return sale
 
 

@@ -1,4 +1,5 @@
 from django.db import models
+from Core.tenancy import TenantManager, business_fk
 from django.conf import settings
 from django.utils import timezone
 
@@ -24,6 +25,10 @@ class NotificationLevel(models.TextChoices):
 
 
 class Notification(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -61,6 +66,10 @@ class Notification(models.Model):
 
 
 class NotificationPreference(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='notification_preferences')
     notification_type = models.CharField(max_length=64, choices=NotificationType.choices, default=NotificationType.GENERIC)
     # channels: list like ['in_app', 'email', 'sms']

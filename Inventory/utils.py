@@ -6,44 +6,37 @@ from django.db import transaction
 from .models import Purchase
 
 
-def generate_purchase_reference():
+def generate_purchase_reference(business_id=None):
     """
-    Generate a professional date-based purchase reference.
-    Format: PO-YYYY-MM-[sequential number]
-    Example: PO-2025-03-001, PO-2025-03-002, etc.
-    
-    Thread-safe and handles concurrent requests.
+    Generate the next purchase reference of a business.
+    Format: PO-YYYY-MM-NNN (NNN restarts each month, per business).
+
+    Numbers come from the business's own counter for the month
+    (``BusinessSequence`` "purchase:YYYY-MM"), so two businesses can both
+    have PO-2026-12-001 and concurrent requests never collide. A counter's
+    first use continues after the business's highest existing number.
     """
+    from Core.models import BusinessSequence
+    from Core.tenancy import fallback_business_id
+
+    if business_id is None:
+        business_id = fallback_business_id()
     today = datetime.now().date()
-    year = today.year
-    month = today.month
-    
-    # Format: PO-2025-03
-    reference_prefix = f"PO-{year}-{month:02d}"
-    
-    with transaction.atomic():
-        # Find the highest number for today's date
-        today_purchases = Purchase.objects.filter(
-            reference__startswith=reference_prefix
-        ).order_by('-reference')
-        
-        if today_purchases.exists():
-            # Extract the last number and increment
-            last_ref = today_purchases.first().reference
+    reference_prefix = f"PO-{today.year}-{today.month:02d}"
+
+    def seed():
+        highest = 0
+        for ref in Purchase.objects.filter(
+            business_id=business_id, reference__startswith=reference_prefix + '-'
+        ).values_list('reference', flat=True):
             try:
-                last_num = int(last_ref.split('-')[-1])
-                next_num = last_num + 1
+                highest = max(highest, int(ref.rsplit('-', 1)[1]))
             except (ValueError, IndexError):
-                next_num = 1
-        else:
-            next_num = 1
-        
-        # Generate the reference
-        new_reference = f"{reference_prefix}-{next_num:03d}"
-        
-        # Verify it doesn't exist (shouldn't happen, but safety check)
-        while Purchase.objects.filter(reference=new_reference).exists():
-            next_num += 1
-            new_reference = f"{reference_prefix}-{next_num:03d}"
-        
-        return new_reference
+                continue
+        return highest + 1
+
+    with transaction.atomic():
+        number = BusinessSequence.allocate(
+            business_id, f"{BusinessSequence.PURCHASE}:{today.year}-{today.month:02d}", start=seed
+        )
+    return f"{reference_prefix}-{number:03d}"

@@ -1,4 +1,5 @@
 from django.db import models
+from Core.tenancy import TenantManager, business_fk
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
@@ -17,9 +18,12 @@ class ExpenseCategory(BaseModel):
     expenses that reference a retired category are never orphaned.
     """
 
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     name = models.CharField(
         max_length=100,
-        unique=True,
         db_index=True,
         help_text="Expense category name (e.g. Rent, Utilities, Salaries)",
     )
@@ -34,6 +38,9 @@ class ExpenseCategory(BaseModel):
     )
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(models.F('business'), models.functions.Lower('name'), name='unique_expense_category_name_per_business'),
+        ]
         ordering = ["name"]
         verbose_name = "Expense Category"
         verbose_name_plural = "Expense Categories"
@@ -79,6 +86,10 @@ class Expense(BaseModel):
     # ------------------------------------------------------------------ #
     # Core fields                                                          #
     # ------------------------------------------------------------------ #
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
 
     category = models.ForeignKey(
         ExpenseCategory,

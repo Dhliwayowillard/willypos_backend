@@ -24,6 +24,20 @@ class ReturnProcessingError(Exception):
     pass
 
 
+def _return_location(product):
+    """Active location that already holds this product (most stock first).
+
+    Products have no direct location relation; stock is held in Stock rows.
+    """
+    stock = (
+        Stock.objects.filter(product=product, location__is_active=True)
+        .select_related('location')
+        .order_by('-quantity', 'location_id')
+        .first()
+    )
+    return stock.location if stock else None
+
+
 class ReturnProcessor:
     """Professional return processing with inventory and sales synchronization"""
     
@@ -76,12 +90,8 @@ class ReturnProcessor:
                             f"Product {product.name if product else 'Unknown'} is inactive or unavailable"
                         )
                     
-                    # Increment inventory for each location that had this item deducted
-                    # Default to primary location if not specified
-                    primary_location = product.locations.filter(is_primary=True).first()
-                    if not primary_location:
-                        # Fallback to any available location
-                        primary_location = product.locations.first()
+                    # Put the item back at the location that already holds it
+                    primary_location = _return_location(product)
                     
                     if primary_location:
                         stock_record, created = Stock.objects.get_or_create(
@@ -191,9 +201,7 @@ class ReturnProcessor:
                         )
                     
                     # Decrement inventory for purchase returns (items going back to supplier)
-                    primary_location = product.locations.filter(is_primary=True).first()
-                    if not primary_location:
-                        primary_location = product.locations.first()
+                    primary_location = _return_location(product)
                     
                     if primary_location:
                         stock_record = Stock.objects.filter(

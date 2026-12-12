@@ -1,43 +1,35 @@
 from django.db import models
+from Core.tenancy import TenantManager, business_fk
 from django.core.exceptions import ValidationError
 from Core.models import BaseModel, BaseSyncModel
 def generate_sku(category: "Category") -> str:
     """
-    Generate the next globally-unique SKU for a given category.
- 
+    Generate the next SKU for a product of ``category`` (plan section 3).
+
     Format: <CAT>-<NNNN>
       - <CAT>  : first three letters of the category name, uppercased.
-      - <NNNN> : zero-padded 4-digit sequence derived from the highest
-                 existing SKU sequence number across *all* products,
-                 ensuring global uniqueness regardless of category.
- 
-    The query is wrapped in select_for_update() so concurrent product
-    creation cannot allocate the same sequence number.
- 
-    Raises:
-        ValueError: When the 4-digit sequence space (0000-9999) is
-                    exhausted — i.e., 10 000 products exist.
+      - <NNNN> : the business's own SKU counter, zero-padded to at least
+                 4 digits. It continues past 9999 (GRO-10000) instead of
+                 failing.
+
+    The counter is one ``BusinessSequence`` row per business, locked by an
+    ``UPDATE ... RETURNING``, so concurrent creates in one business queue on
+    that row and never collide, and other businesses are unaffected. Its first
+    use continues after the business's highest existing ``sku_sequence``.
+    Must run inside a transaction (``Product._assign_sku`` opens one).
     """
+    from django.db.models import Max
+    from Core.models import BusinessSequence
+
+    business_id = category.business_id
     prefix = category.name[:3].upper()
- 
-    # Lock all existing SKU rows for the duration of this transaction so
-    # no two concurrent saves can read the same "max" and collide.
-    last_product = (
-        Product.objects.select_for_update()
-        .filter(sku__isnull=False)
-        .order_by("-sku_sequence")
-        .first()
-    )
- 
-    next_sequence = (last_product.sku_sequence + 1) if last_product else 0
- 
-    if next_sequence > 9999:
-        raise ValueError(
-            "SKU sequence space exhausted (0000–9999). "
-            "Extend the sequence length before adding more products."
-        )
- 
-    return f"{prefix}-{next_sequence:04d}"
+
+    def seed():
+        highest = Product.objects.filter(business_id=business_id).aggregate(m=Max("sku_sequence"))["m"]
+        return 0 if highest is None else highest + 1
+
+    sequence = BusinessSequence.allocate(business_id, BusinessSequence.SKU, start=seed)
+    return f"{prefix}-{sequence:04d}"
 
 
 class Category(BaseSyncModel):
@@ -45,9 +37,12 @@ class Category(BaseSyncModel):
     Product categories for organizational structure.
     Inherits audit trail from BaseModel.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     name = models.CharField(
         max_length=100,
-        unique=True,
         db_index=True,
         help_text="Unique category name"
     )
@@ -62,6 +57,9 @@ class Category(BaseSyncModel):
     )
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(models.F('business'), models.functions.Lower('name'), name='unique_category_name_per_business'),
+        ]
         ordering = ['name']
         verbose_name_plural = "Categories"
         indexes = [
@@ -89,6 +87,10 @@ class Product(BaseSyncModel):
     from the linked category the moment the product is first persisted.
     `sku_sequence` is an internal bookkeeping field; treat it as read-only.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     name = models.CharField(
         max_length=255,
         db_index=True,
@@ -104,7 +106,6 @@ class Product(BaseSyncModel):
     # SKU — managed entirely by the model; never set by callers directly.
     sku = models.CharField(
         max_length=10,          # "XXX-9999" = 8 chars; a little headroom
-        unique=True,
         db_index=True,
         editable=False,         # hidden in Django admin / DRF by default
         help_text="Auto-assigned Stock Keeping Unit (category prefix + 4-digit sequence)",
@@ -117,11 +118,18 @@ class Product(BaseSyncModel):
 
     barcode = models.CharField(
         max_length=50,
-        unique=True,
         null=True,
         blank=True,
         db_index=True,
         help_text="Barcode for scanning"
+    )
+    name_key = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        db_index=True,
+        editable=False,
+        help_text="Normalised name used to detect duplicates (see Inventory.naming); maintained automatically"
     )
     description = models.TextField(
         blank=True,
@@ -171,6 +179,15 @@ class Product(BaseSyncModel):
             models.Index(fields=['name']),
         ]
         constraints = [
+            models.UniqueConstraint(fields=['business', 'sku'], name='unique_sku_per_business'),
+            models.UniqueConstraint(fields=['business', 'barcode'], condition=models.Q(barcode__isnull=False) & ~models.Q(barcode=''), name='unique_barcode_per_business'),
+            # Backstop for concurrent requests: two active products can never
+            # share a normalised name. Inactive products may keep a name.
+            models.UniqueConstraint(
+                fields=['business', 'name_key'],
+                condition=models.Q(is_active=True) & ~models.Q(name_key=''),
+                name='unique_active_product_name_key_per_business',
+            ),
             models.CheckConstraint(
                 condition=models.Q(cost_price__gte=0),
                 name='cost_price_non_negative'
@@ -198,24 +215,67 @@ class Product(BaseSyncModel):
  
         with transaction.atomic():
             sku = generate_sku(self.category)
-            sequence = int(sku.split("-")[1])
+            sequence = int(sku.rsplit("-", 1)[1])
             self.sku = sku
             self.sku_sequence = sequence
  
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        # Remember what was stored so save() only re-checks names that changed.
+        instance._stored_name_state = (
+            instance.__dict__.get('name'),
+            instance.__dict__.get('is_active'),
+        )
+        return instance
+
+    def _prepare_name(self) -> None:
+        """Normalise the name, refresh ``name_key`` and reject definite duplicates.
+
+        Runs before the SKU is generated, so a rejected duplicate never consumes
+        a SKU sequence number or creates a barcode. Only the cheap, definite check
+        (same name key among active products) happens here; the database's partial
+        unique index covers concurrent saves. Saving an existing product whose
+        name and active flag did not change is never re-validated, so legacy
+        records stay editable.
+        """
+        from . import naming
+
+        stored = getattr(self, '_stored_name_state', None)
+        if not self._state.adding and stored and stored == (self.name, self.is_active):
+            if not self.name_key:
+                self.name_key = naming.build_name_key(self.name)
+            return
+
+        business_id = self.business_id or getattr(self.category, 'business_id', None)
+        check = naming.check_definite_duplicate(
+            self.name, exclude_id=self.pk, is_active=self.is_active, business_id=business_id,
+        )
+        if not check.valid:
+            raise naming.DuplicateProductError(check)
+        self.name = check.name
+        self.name_key = check.name_key
+
     def save(self, *args, **kwargs) -> None:
         """
-        Intercept save to auto-assign the SKU on first creation.
+        Validate the name, then auto-assign the SKU on first creation.
  
-        Re-assigning the SKU on updates is explicitly blocked: changing
-        a product's category after creation should *not* silently alter
-        its SKU, as that would break barcodes, purchase orders, and any
-        external reference already in the field.
+        Duplicate validation always runs *before* SKU generation. Re-assigning
+        the SKU on updates is explicitly blocked: changing a product's category
+        after creation should *not* silently alter its SKU, as that would break
+        barcodes, purchase orders, and any external reference already in the field.
         """
+        self._prepare_name()
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and ('name' in update_fields or 'is_active' in update_fields):
+            kwargs['update_fields'] = set(update_fields) | {'name', 'name_key'}
+
         if not self.pk:
             # Brand-new product — generate SKU before the INSERT.
             self._assign_sku()
  
         super().save(*args, **kwargs)
+        self._stored_name_state = (self.name, self.is_active)
 
     # Validation
     def clean(self):
@@ -259,6 +319,10 @@ class Location(BaseSyncModel):
     Physical storage locations (warehouses, shelves, etc.).
     Each location can hold inventory for any product.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     branch = models.ForeignKey(
         'Core.Branch',
         on_delete=models.PROTECT,
@@ -333,6 +397,10 @@ class Location(BaseSyncModel):
 
 
 class Stock(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     client_id = models.UUIDField(unique=True, null=True, blank=True, db_index=True)
     """
     Inventory levels per product per location.
@@ -358,6 +426,10 @@ class Stock(models.Model):
         default=0,
         help_text="Quantity reserved for pending sales"
     )
+    is_oversold = models.BooleanField(
+        default=False,
+        help_text="Set only by the sync processor when an offline sale drove stock below zero",
+    )
 
     class Meta:
         unique_together = ("product", "location")
@@ -367,8 +439,8 @@ class Stock(models.Model):
         ]
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(quantity__gte=0),
-                name='quantity_non_negative'
+                condition=models.Q(quantity__gte=0) | models.Q(is_oversold=True),
+                name='quantity_non_negative_unless_oversold'
             ),
             models.CheckConstraint(
                 condition=models.Q(reserved_quantity__gte=0),
@@ -383,11 +455,11 @@ class Stock(models.Model):
 
     def clean(self):
         """Validate stock constraints."""
-        if self.quantity < 0:
+        if self.quantity < 0 and not self.is_oversold:
             raise ValidationError("Stock quantity cannot be negative")
         if self.reserved_quantity < 0:
             raise ValidationError("Reserved quantity cannot be negative")
-        if self.reserved_quantity > self.quantity:
+        if self.reserved_quantity > self.quantity and not self.is_oversold:
             raise ValidationError(
                 "Reserved quantity cannot exceed total quantity"
             )
@@ -412,6 +484,10 @@ class StockTransaction(BaseSyncModel):
         (RETURN, "Return - Customer/Supplier"),
         (ADJUSTMENT, "Adjustment - Inventory Count"),
     )
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
 
     product = models.ForeignKey(
         Product,
@@ -479,6 +555,10 @@ class StockTransaction(BaseSyncModel):
 
 class StockAdjustment(BaseSyncModel):
     """Formal stock adjustment record capturing before/after quantities."""
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
 
     product = models.ForeignKey(
         Product,
@@ -590,6 +670,10 @@ class Supplier(BaseSyncModel):
     """
     Vendor information for procurement operations.
     """
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     name = models.CharField(
         max_length=255,
         db_index=True,
@@ -644,6 +728,10 @@ class Purchase(BaseSyncModel):
         (CANCELLED, "Cancelled"),
     )
 
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     branch = models.ForeignKey(
         'Core.Branch',
         on_delete=models.PROTECT,
@@ -660,7 +748,6 @@ class Purchase(BaseSyncModel):
     )
     reference = models.CharField(
         max_length=100,
-        unique=True,
         blank=True,
         db_index=True,
         help_text="Purchase order / Invoice reference"
@@ -691,6 +778,9 @@ class Purchase(BaseSyncModel):
     )
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['business', 'reference'], condition=~models.Q(reference=''), name='unique_purchase_reference_per_business'),
+        ]
         ordering = ['-created_at']
         indexes = [
             models.Index(fields=['supplier', 'created_at']),
@@ -755,6 +845,10 @@ class Purchase(BaseSyncModel):
 
 
 class PurchaseItem(models.Model):
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
+
     client_id = models.UUIDField(unique=True, null=True, blank=True, db_index=True)
     """
     Line items for a purchase order.
@@ -829,6 +923,10 @@ class StockMovement(BaseSyncModel):
         ('PURCHASE', 'Purchase Receipt'),
         ('ADJUSTMENT', 'Manual Count Adjustment'),
     ]
+
+    business = business_fk()
+    objects = TenantManager()
+    unscoped = models.Manager()  # deliberate platform-level lookups only
 
     product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='movements')
     location = models.ForeignKey(Location, on_delete=models.PROTECT, related_name='movements')
